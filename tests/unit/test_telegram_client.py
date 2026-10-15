@@ -1,0 +1,143 @@
+import json
+from collections.abc import AsyncIterator
+
+import httpx
+import pytest
+import respx
+
+from repo_digest.telegram.admin import AdminNotifier
+from repo_digest.telegram.client import (
+    API_URL,
+    ChatMigratedError,
+    ChatUnavailableError,
+    TelegramClient,
+    TelegramError,
+    escape_html,
+)
+
+TOKEN = "123456:secret-bot-token"
+BASE = f"{API_URL}/bot{TOKEN}"
+
+
+@pytest.fixture
+def sleeps() -> list[float]:
+    return []
+
+
+@pytest.fixture
+async def client(sleeps: list[float]) -> AsyncIterator[TelegramClient]:
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    tg = TelegramClient(TOKEN, sleep=fake_sleep)
+    yield tg
+    await tg.aclose()
+
+
+def error(code: int, description: str, **parameters: int) -> httpx.Response:
+    body: dict[str, object] = {"ok": False, "error_code": code, "description": description}
+    if parameters:
+        body["parameters"] = parameters
+    return httpx.Response(code, json=body)
+
+
+@respx.mock
+async def test_send_message(client: TelegramClient) -> None:
+    route = respx.post(f"{BASE}/sendMessage").respond(
+        json={"ok": True, "result": {"message_id": 42}}
+    )
+
+    message_id = await client.send_message(-1001, "<b>hi</b>", thread_id=7)
+
+    assert message_id == 42
+    payload = json.loads(route.calls.last.request.content)
+    assert payload == {
+        "chat_id": -1001,
+        "text": "<b>hi</b>",
+        "parse_mode": "HTML",
+        "link_preview_options": {"is_disabled": True},
+        "message_thread_id": 7,
+    }
+
+
+@respx.mock
+async def test_flood_control_waits_retry_after(client: TelegramClient, sleeps: list[float]) -> None:
+    respx.post(f"{BASE}/sendMessage").mock(
+        side_effect=[
+            error(429, "Too Many Requests: retry after 3", retry_after=3),
+            httpx.Response(200, json={"ok": True, "result": {"message_id": 1}}),
+        ]
+    )
+
+    assert await client.send_message(-1001, "x") == 1
+    assert sleeps == [3.0]
+
+
+@pytest.mark.parametrize(
+    ("code", "description"),
+    [
+        (403, "Forbidden: bot was kicked from the supergroup chat"),
+        (403, "Forbidden: bot is not a member of the channel chat"),
+        (400, "Bad Request: chat not found"),
+        (400, "Bad Request: not enough rights to send text messages to the chat"),
+        (400, "Bad Request: message thread not found"),
+    ],
+)
+@respx.mock
+async def test_unusable_chats(client: TelegramClient, code: int, description: str) -> None:
+    respx.post(f"{BASE}/sendMessage").mock(return_value=error(code, description))
+
+    with pytest.raises(ChatUnavailableError) as exc_info:
+        await client.send_message(-1001, "x")
+    assert exc_info.value.description == description
+
+
+@respx.mock
+async def test_group_upgraded_to_supergroup(client: TelegramClient) -> None:
+    respx.post(f"{BASE}/sendMessage").mock(
+        return_value=error(
+            400,
+            "Bad Request: group chat was upgraded to a supergroup chat",
+            migrate_to_chat_id=-1009999,
+        )
+    )
+
+    with pytest.raises(ChatMigratedError) as exc_info:
+        await client.send_message(-123, "x")
+    assert exc_info.value.new_chat_id == -1009999
+
+
+@respx.mock
+async def test_network_failures_never_expose_the_token(client: TelegramClient) -> None:
+    respx.post(f"{BASE}/sendMessage").mock(
+        side_effect=httpx.ConnectError(f"failed to connect to {BASE}/sendMessage")
+    )
+
+    with pytest.raises(TelegramError) as exc_info:
+        await client.send_message(-1001, "x")
+    assert TOKEN not in str(exc_info.value)
+    assert "unreachable (ConnectError)" in str(exc_info.value)
+
+
+@respx.mock
+async def test_bot_status_looks_up_the_bot_once(client: TelegramClient) -> None:
+    me = respx.post(f"{BASE}/getMe").respond(json={"ok": True, "result": {"id": 555}})
+    member = respx.post(f"{BASE}/getChatMember").respond(
+        json={"ok": True, "result": {"status": "administrator"}}
+    )
+
+    assert await client.bot_status(-1001) == "administrator"
+    assert await client.bot_status(-1002) == "administrator"
+    assert me.call_count == 1
+    assert json.loads(member.calls.last.request.content) == {"chat_id": -1002, "user_id": 555}
+
+
+@respx.mock
+async def test_admin_notifier_swallows_failures(client: TelegramClient) -> None:
+    respx.post(f"{BASE}/sendMessage").mock(return_value=error(400, "Bad Request: chat not found"))
+
+    await AdminNotifier(client, -1001).notify("worker started")  # does not raise
+
+
+def test_escape_html() -> None:
+    assert escape_html("a < b && c > d") == "a &lt; b &amp;&amp; c &gt; d"
