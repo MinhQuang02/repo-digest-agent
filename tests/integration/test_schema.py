@@ -11,7 +11,13 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from repo_digest.manage import ensure_api_role, set_config
+from repo_digest.manage import (
+    API_GROUP,
+    READONLY_GROUP,
+    UsageError,
+    ensure_login_role,
+    set_config,
+)
 from repo_digest.storage.models import Checkpoint, Job, JobKind, Run, Subscription
 from tests.integration.conftest import add_subscription
 
@@ -24,8 +30,8 @@ async def test_api_role_sees_only_its_configuration(engine: AsyncEngine, databas
         "GLM_API_KEY": "glm-secret",
     }.items():
         await set_config(engine, key, value)
-    assert await ensure_api_role(engine, "test_api", "api-pass") == "created"
-    assert await ensure_api_role(engine, "test_api", "api-pass-2") == "updated"
+    assert await ensure_login_role(engine, "test_api", "api-pass", API_GROUP) == "created"
+    assert await ensure_login_role(engine, "test_api", "api-pass-2", API_GROUP) == "updated"
     api_url = make_url(database_url).set(username="test_api", password="api-pass-2")
     api_engine = create_async_engine(api_url, hide_parameters=True)
     try:
@@ -41,7 +47,7 @@ async def test_api_role_sees_only_its_configuration(engine: AsyncEngine, databas
 async def test_api_role_can_manage_subscriptions_and_jobs(
     engine: AsyncEngine, database_url: str
 ) -> None:
-    await ensure_api_role(engine, "test_api2", "pw")
+    await ensure_login_role(engine, "test_api2", "pw", API_GROUP)
     api_engine = create_async_engine(
         make_url(database_url).set(username="test_api2", password="pw"), hide_parameters=True
     )
@@ -66,6 +72,32 @@ async def test_api_role_can_manage_subscriptions_and_jobs(
             await session.delete(await session.get(Subscription, sub.id))  # cascades
     finally:
         await api_engine.dispose()
+
+
+async def test_readonly_role_reads_tables_but_no_configuration_values(
+    engine: AsyncEngine, sessions: async_sessionmaker[AsyncSession], database_url: str
+) -> None:
+    await set_config(engine, "GITHUB_TOKEN", "gh")
+    await add_subscription(sessions)
+    assert await ensure_login_role(engine, "test_ro", "ro-pass", READONLY_GROUP) == "created"
+    with pytest.raises(UsageError, match="unknown group role"):
+        await ensure_login_role(engine, "test_ro", "ro-pass", "pg_write_all_data")
+    ro_engine = create_async_engine(
+        make_url(database_url).set(username="test_ro", password="ro-pass"), hide_parameters=True
+    )
+    try:
+        async with ro_engine.connect() as conn:
+            for table in ("jobs", "runs", "checkpoints"):
+                await conn.execute(text(f"SELECT * FROM {table}"))  # noqa: S608
+            assert await conn.scalar(text("SELECT count(*) FROM subscriptions")) == 1
+            keys = (await conn.execute(text("SELECT key FROM configuration_keys"))).scalars()
+            assert keys.all() == ["GITHUB_TOKEN"]
+        for statement in ("SELECT value FROM configuration", "DELETE FROM subscriptions"):
+            async with ro_engine.connect() as conn:
+                with pytest.raises(DBAPIError, match="permission denied"):
+                    await conn.execute(text(statement))
+    finally:
+        await ro_engine.dispose()
 
 
 async def test_deleting_a_subscription_cascades(

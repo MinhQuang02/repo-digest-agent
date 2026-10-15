@@ -16,8 +16,8 @@ over SSH: there is no registry and no CI pipeline yet.
 
 ## Reference VM
 
-**2 vCPU, 3.8 GiB RAM, 4 GiB swap, 20 GB disk (about 16 GB free)**, Ubuntu
-22.04, Docker Engine and the Compose plugin from Docker's apt repository. The
+**2 vCPU, 3.8 GiB RAM, 4 GiB swap, 20 GB system disk and a 60 GB data disk**,
+Ubuntu 22.04, Docker Engine and the Compose plugin from Docker's apt repository. The
 deploy user runs Docker through `sudo`; it is not in the `docker` group.
 Outbound HTTPS to GitHub, Telegram, Anthropic, Docker Hub and PyPI works.
 Network exposure (security groups, firewall) is managed by the operator.
@@ -32,18 +32,18 @@ Network exposure (security groups, firewall) is managed by the operator.
 | sandbox | 768 MiB | (phase P3) ripgrep and symbol indexing, per-call limits |
 | OS + page cache | ~0.8 GiB | swap absorbs peaks |
 
-- **Disk:** Docker images take about 2–3 GB (the app image is ~620 MB) and
-  Postgres stays small. Git mirrors dominate: (blobless mirror size) × (number of
-  subscriptions), plus temporary workspaces. Agreed: the operator enlarges the
-  disk to at least 60 GB, preferably 100 GB (P0 report §1), before the number of
-  subscriptions grows.
+- **Disk:** the 60 GB data disk (ext4, label `repo-digest`) is mounted at
+  `/srv/repo-digest` and holds the code, Postgres and the per-subscription data.
+  Git mirrors dominate: (blobless mirror size) × (number of subscriptions), plus
+  temporary workspaces (P0 report §1). Docker images and build cache (about
+  2–3 GB) stay on the system disk under `/var/lib/docker`.
 - **CPU:** clones and fetches are serialized and low-priority; job concurrency
   defaults to 2 (`MAX_CONCURRENT_JOBS`).
 
 ## Layout on the VM
 
 ```text
-/srv/repo-digest/
+/srv/repo-digest/   # data disk, /etc/fstab: UUID=… ext4 defaults,noatime,nofail
   .env        # bootstrap settings and database passwords, chmod 600, never synced
   app/        # code, synced by scripts/deploy.sh (rsync --delete)
   data/       # DATA_DIR, owned by uid 10001 (the containers' user)
@@ -58,6 +58,7 @@ POSTGRES_USER=repo_digest
 POSTGRES_PASSWORD=<openssl rand -hex 24>
 POSTGRES_DB=repo_digest
 API_DATABASE_PASSWORD=<openssl rand -hex 24>   # login role of the api service
+READONLY_DATABASE_PASSWORD=<openssl rand -hex 24>  # optional: read-only role for operators
 API_BIND=127.0.0.1                             # 0.0.0.0 publishes the API
 API_PORT=8000
 ```
@@ -67,7 +68,7 @@ API_PORT=8000
 | Service | Published ports | Mounts | Database role | Configuration it can read |
 |---|---|---|---|---|
 | `postgres` | `127.0.0.1:5432` | `postgres/` | owner | |
-| `migrate` | none | none | owner | runs `alembic upgrade head` and `repo-digest-manage ensure-api-role`, then exits; api and worker start only after it succeeded |
+| `migrate` | none | none | owner | runs `alembic upgrade head`, `repo-digest-manage ensure-api-role` and `ensure-readonly-role`, then exits; api and worker start only after it succeeded |
 | `api` | `${API_BIND}:${API_PORT}` | none | `repo_digest_api` (member of `digest_api`) | `api_configuration` view: `GITHUB_TOKEN`, `TELEGRAM_BOT_TOKEN`, `IMPORT_MODEL_DEFAULT` |
 | `worker` | none | `data/` read-write | owner | all of `configuration` |
 
@@ -126,11 +127,30 @@ Required: `GITHUB_TOKEN` (fine-grained, public repositories read-only),
 
 ## Database access from a workstation
 
-Postgres is published only on the VM's loopback interface. Use an SSH tunnel:
+Postgres is published only on the VM's loopback interface, so connect through
+SSH. Browse the data as `repo_digest_readonly` (member of `digest_readonly`): it
+can `SELECT` from `subscriptions`, `jobs`, `runs`, `checkpoints` and the
+`configuration_keys` view (key names and update times), but cannot read
+configuration values or change anything. Its password is
+`READONLY_DATABASE_PASSWORD` in `/srv/repo-digest/.env`; the role is created or
+updated by `migrate` on every deploy.
+
+DataGrip (or any JDBC client with an SSH tunnel):
+
+| Setting | Value |
+|---|---|
+| Driver | PostgreSQL |
+| SSH/SSL → Use SSH tunnel | host `<vm>`, port `<ssh port>`, user `stackops`, authentication *Key pair*, private key `<key file>.pem` |
+| Host / Port | `localhost` / `5432` (as seen from the VM) |
+| Database | `repo_digest` |
+| User / Password | `repo_digest_readonly` / `READONLY_DATABASE_PASSWORD` |
+| Options → Read-only | on (a second guard; the role cannot write anyway) |
+
+With psql, open the tunnel yourself:
 
 ```bash
 ssh -N -L 15432:127.0.0.1:5432 -p <port> -i <key> stackops@<vm>
-psql postgresql://repo_digest@localhost:15432/repo_digest
+psql postgresql://repo_digest_readonly@localhost:15432/repo_digest
 ```
 
 ## Local development

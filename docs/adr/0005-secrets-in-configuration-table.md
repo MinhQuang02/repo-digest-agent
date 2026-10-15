@@ -37,6 +37,9 @@ null, updated_at timestamptz not null)`:
 - The api loads only `GITHUB_TOKEN`, `TELEGRAM_BOT_TOKEN` and the non-secret
   `IMPORT_MODEL_DEFAULT`, through the `api_configuration` view. Its database role
   (a member of `digest_api`) can read that view but not the `configuration` table.
+  Operators browse the data as a member of `digest_readonly`, which can read the
+  agent's tables and the `configuration_keys` view (key names and update times)
+  but no configuration values.
 - The operator inserts and rotates values with `psql`. Values never appear in
   migrations, fixtures, logs or the repository.
 

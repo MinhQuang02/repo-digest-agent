@@ -36,6 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     pauses and resumes subscriptions on repository or chat problems. Guide
     building and digests are placeholders.
   - Docker image, `compose.yaml` (VM) and `compose.dev.yaml`; `scripts/vm-set-config.sh`.
+- `digest_readonly` role, `configuration_keys` view and
+  `repo-digest-manage ensure-readonly-role`: read-only database access for
+  operators (DataGrip, psql) without configuration values.
 - Phase P0: survey and spike scripts (`scripts/p0/`), P0 report with
   measurements and default parameters, ADR 0010 (Pydantic AI harness) and
   ADR 0011 (GLM 5.3 imports with narrow section agents).

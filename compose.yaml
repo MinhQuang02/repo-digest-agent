@@ -1,7 +1,8 @@
 # Production stack on the VM (see docs/deployment.md). Variables come from
 # /srv/repo-digest/.env through `docker compose --env-file`:
 #   POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB, API_DATABASE_PASSWORD (URL-safe),
-#   optional: DATA_ROOT, API_BIND, API_PORT, POSTGRES_HOST_PORT, LOG_LEVEL.
+#   optional: READONLY_DATABASE_PASSWORD, DATA_ROOT, API_BIND, API_PORT,
+#   POSTGRES_HOST_PORT, LOG_LEVEL.
 name: repo-digest
 
 x-app: &app
@@ -37,10 +38,14 @@ services:
   migrate:
     <<: *app
     restart: "no"
-    command: ["sh", "-c", "alembic upgrade head && repo-digest-manage ensure-api-role"]
+    command:
+      - sh
+      - -c
+      - alembic upgrade head && repo-digest-manage ensure-api-role && repo-digest-manage ensure-readonly-role
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       API_DATABASE_PASSWORD: ${API_DATABASE_PASSWORD:?}
+      READONLY_DATABASE_PASSWORD: ${READONLY_DATABASE_PASSWORD:-}
       LOG_FORMAT: json
     depends_on:
       postgres: {condition: service_healthy}
