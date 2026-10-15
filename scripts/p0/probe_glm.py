@@ -11,6 +11,7 @@ Prints one JSON document; never prints the key.
 import json
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -183,7 +184,137 @@ def _get(body: Any, key: str) -> Any:
     return body.get(key) if isinstance(body, dict) else None
 
 
+REASONING_QUESTION = (
+    "A repository has 20,000 commits and 60 merged pull requests a day. Propose, in at "
+    "most five bullet points, how a daily digest agent should decide which pull requests "
+    "are worth reporting."
+)
+# Request fields that OpenAI-compatible servers use to control reasoning.
+REASONING_VARIANTS: dict[str, dict[str, Any]] = {
+    "default": {},
+    "reasoning_effort=low": {"reasoning_effort": "low"},
+    "reasoning_effort=high": {"reasoning_effort": "high"},
+    "thinking=disabled (Z.AI)": {"thinking": {"type": "disabled"}},
+    "enable_thinking=false (SGLang/vLLM)": {"chat_template_kwargs": {"enable_thinking": False}},
+}
+
+
+def probe_reasoning_controls(
+    client: httpx.Client, base: str, model: str, repeats: int
+) -> dict[str, Any]:
+    """Which request fields change how many reasoning tokens the model spends.
+
+    Each variant runs `repeats` times, interleaved, because single samples are noisy.
+    """
+    url = f"{root(base)}/v1/chat/completions"
+    results: dict[str, list[dict[str, Any]]] = {name: [] for name in REASONING_VARIANTS}
+    for _ in range(repeats):
+        for name, extra in REASONING_VARIANTS.items():
+            body = {
+                "model": model,
+                "messages": [{"role": "user", "content": REASONING_QUESTION}],
+                "max_tokens": 8000,
+                **extra,
+            }
+            status, payload, secs = timed_post(client, url, body)
+            usage = _get(payload, "usage") or {}
+            details = usage.get("completion_tokens_details") or {}
+            message = payload["choices"][0]["message"] if status == 200 else {}
+            reasoning_text = message.get("reasoning_content") or message.get("reasoning") or ""
+            results[name].append(
+                {
+                    "status": status,
+                    "seconds": secs,
+                    "completion_tokens": usage.get("completion_tokens"),
+                    "reasoning_tokens": details.get("reasoning_tokens"),
+                    "reasoning_chars": len(reasoning_text),
+                    "answer_chars": len(message.get("content") or ""),
+                    "error": None if status == 200 else str(payload)[:200],
+                }
+            )
+    return results
+
+
+LATENCY_PROMPT_TOKENS = (100, 10_000, 40_000, 120_000)
+
+
+def probe_latency(
+    client: httpx.Client, base: str, model: str, filler: str, repeats: int
+) -> list[dict[str, Any]]:
+    """Time to response headers and to the first streamed token, by prompt size.
+
+    Output is capped at a few tokens with reasoning set low, so the timings show
+    queueing plus prompt processing rather than generation.
+    """
+    url = f"{root(base)}/v1/chat/completions"
+    samples = []
+    for _ in range(repeats):
+        for tokens in LATENCY_PROMPT_TOKENS:
+            text = (filler * (tokens * 4 // len(filler) + 1))[: tokens * 4]
+            body = {
+                "model": model,
+                "messages": [{"role": "user", "content": f"{text}\n\nReply with the word OK."}],
+                "max_tokens": 16,
+                "reasoning_effort": "low",
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            }
+            started = time.monotonic()
+            headers_at = first_token_at = None
+            usage: dict[str, Any] = {}
+            status = 0
+            try:
+                with client.stream("POST", url, json=body) as response:
+                    status = response.status_code
+                    headers_at = time.monotonic() - started
+                    for line in response.iter_lines():
+                        if not line.startswith("data: ") or line == "data: [DONE]":
+                            continue
+                        chunk = json.loads(line[6:])
+                        if chunk.get("usage"):
+                            usage = chunk["usage"]
+                        if first_token_at is None and chunk.get("choices"):
+                            first_token_at = time.monotonic() - started
+            except httpx.HTTPError as exc:
+                usage = {"error": f"{type(exc).__name__}: {exc}"}
+            samples.append(
+                {
+                    "prompt_tokens_target": tokens,
+                    "status": status,
+                    "headers_s": round(headers_at, 2) if headers_at is not None else None,
+                    "first_token_s": round(first_token_at, 2) if first_token_at else None,
+                    "total_s": round(time.monotonic() - started, 2),
+                    "prompt_tokens": usage.get("prompt_tokens"),
+                    "cached_tokens": (usage.get("prompt_tokens_details") or {}).get(
+                        "cached_tokens"
+                    ),
+                    "error": usage.get("error"),
+                }
+            )
+            log_line = samples[-1]
+            print(json.dumps(log_line), file=sys.stderr, flush=True)
+    return samples
+
+
 def main() -> None:
+    if "--latency" in sys.argv:
+        env = Env()
+        key = env.glm_api_key.get_secret_value()
+        # Any long, varied text works as filler; the repository README is at hand.
+        filler = Path("README.md").read_text() + Path("docs/architecture.md").read_text()
+        with httpx.Client(headers={"Authorization": f"Bearer {key}"}, timeout=900) as client:
+            latency = probe_latency(client, env.glm_base_url, env.glm_model_id, filler, 2)
+        json.dump(latency, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return
+    if "--reasoning" in sys.argv:
+        env = Env()
+        key = env.glm_api_key.get_secret_value()
+        with httpx.Client(headers={"Authorization": f"Bearer {key}"}, timeout=600) as client:
+            samples = probe_reasoning_controls(client, env.glm_base_url, env.glm_model_id, 3)
+        json.dump(samples, sys.stdout, indent=2, ensure_ascii=False)
+        sys.stdout.write("\n")
+        return
     env = Env()
     key = env.glm_api_key.get_secret_value()
     headers = {

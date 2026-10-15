@@ -4,7 +4,7 @@ Needs GITHUB_TOKEN in the environment or in .env, and a mirror produced by
 measure_mirror.py. Prints one JSON document.
 
     uv run python scripts/p0/survey_github.py sgl-project/sglang \
-        --mirror /tmp/p0/sglang/sglang.git --commits 300
+        --mirror data/p0/sglang/sglang.git --commits 300
 """
 
 import argparse

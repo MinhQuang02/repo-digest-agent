@@ -5,7 +5,7 @@ time and peak memory of the operations the worker depends on. Prints one JSON
 document. Nothing outside --workdir is touched.
 
     uv run python scripts/p0/measure_mirror.py https://github.com/sgl-project/sglang \
-        --workdir /tmp/p0 --diff-commits 200
+        --workdir data/p0/sglang --diff-commits 200
 """
 
 import argparse
