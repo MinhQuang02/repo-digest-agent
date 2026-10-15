@@ -1,6 +1,7 @@
 import json
 import logging
 from collections.abc import Iterator
+from datetime import UTC, datetime
 
 import pytest
 import structlog
@@ -56,3 +57,14 @@ def test_json_logging_renders_one_object_per_line(capsys: pytest.CaptureFixture[
     assert first["timestamp"].endswith("Z")
     assert second == second | {"event": "stdlib message", "level": "warning"}
     assert second["logger"] == "uvicorn.error"
+
+
+@pytest.mark.usefixtures("restore_logging")
+def test_json_logging_renders_datetimes_as_iso(capsys: pytest.CaptureFixture[str]) -> None:
+    configure_logging("INFO", "json")
+
+    when = datetime(2026, 10, 16, 16, 6, tzinfo=UTC)
+    structlog.get_logger("test").info("planner.digest_queued", next_run_at=when)
+
+    line = json.loads(capsys.readouterr().out)
+    assert line["next_run_at"] == "2026-10-16T16:06:00+00:00"

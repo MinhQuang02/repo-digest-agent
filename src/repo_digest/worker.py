@@ -163,6 +163,7 @@ class Worker:
         await self.services.admin.notify(
             messages.admin_heartbeat(by_status, failed or 0, runs or 0)
         )
+        log.info("worker.heartbeat", subscriptions=by_status, failed_jobs=failed, runs=runs)
 
 
 async def _serve() -> None:

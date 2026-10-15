@@ -8,6 +8,7 @@ default. Values under credential-like keys are masked before rendering.
 import logging
 import re
 import sys
+from datetime import date
 
 import structlog
 from structlog.typing import EventDict, Processor, WrappedLogger
@@ -28,6 +29,13 @@ def redact_secrets(_logger: WrappedLogger, _method: str, event_dict: EventDict) 
     return event_dict
 
 
+def _json_default(value: object) -> str:
+    """Render dates as ISO 8601 instead of structlog's default ``repr()``."""
+    if isinstance(value, date):
+        return value.isoformat()
+    return repr(value)
+
+
 def configure_logging(level: LogLevel = "INFO", fmt: LogFormat = "json") -> None:
     shared: list[Processor] = [
         structlog.contextvars.merge_contextvars,
@@ -39,7 +47,7 @@ def configure_logging(level: LogLevel = "INFO", fmt: LogFormat = "json") -> None
     renderer: Processor
     if fmt == "json":
         shared.append(structlog.processors.dict_tracebacks)
-        renderer = structlog.processors.JSONRenderer()
+        renderer = structlog.processors.JSONRenderer(default=_json_default)
     else:
         renderer = structlog.dev.ConsoleRenderer()
 
