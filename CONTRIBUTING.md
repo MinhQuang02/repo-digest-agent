@@ -1,0 +1,68 @@
+# Contributing
+
+Thanks for helping improve Repo Digest Agent. This guide covers the local setup,
+the checks every change must pass, and how changes are proposed.
+
+## Development setup
+
+Requirements: Python 3.12, [uv](https://docs.astral.sh/uv/), GNU make, Docker
+(for the local Postgres and sandbox stack).
+
+```bash
+make install          # uv sync --frozen + pre-commit install
+cp .env.example .env  # local bootstrap settings (git-ignored)
+```
+
+## Checks
+
+| Command | What it does |
+|---|---|
+| `make lint` | `ruff check` and `ruff format --check` |
+| `make format` | Apply ruff autofixes and formatting |
+| `make typecheck` | `mypy --strict` over `src/` and `tests/` |
+| `make test` | Unit tests |
+| `make test-integration` | Tests marked `integration` (need local services) |
+| `make check` | lint + typecheck + unit tests |
+
+A change is ready for review only when `make check` passes. The pre-commit hooks
+run the same tools on staged files, plus basic hygiene checks (private keys,
+large files, trailing whitespace) and a `uv.lock` consistency check.
+
+## Tests
+
+- Write tests together with the code. Bug fixes come with a test that fails
+  without the fix.
+- `tests/unit/` must not touch the network, Docker or a database. Mock HTTP with
+  [respx](https://lundberg.github.io/respx/), and build throwaway git
+  repositories in `tmp_path` for git-related code.
+- `tests/integration/` holds tests that need real services; mark them with
+  `@pytest.mark.integration`.
+- `tests/fixtures/` holds recorded GitHub responses. Strip tokens and any
+  personal data before committing a fixture.
+
+## Commits and pull requests
+
+- Use [Conventional Commits](https://www.conventionalcommits.org/):
+  `feat: …`, `fix: …`, `docs: …`, `refactor: …`, `test: …`, `chore: …`; add `!`
+  or a `BREAKING CHANGE:` footer for breaking changes.
+- Keep pull requests small and focused. Describe what changed, why, and how it
+  was tested.
+- Update `CHANGELOG.md` (section `Unreleased`) for user-visible changes.
+- Update `docs/architecture.md` when behaviour changes, and add an ADR in
+  `docs/adr/` for any significant design decision (see
+  [ADR 0001](docs/adr/0001-record-architecture-decisions.md)).
+
+## Code style
+
+- Python 3.12, `src/` layout, full type hints (mypy strict).
+- Ruff decides formatting and import order; don't fight it.
+- Logs are structured: `log.info("event.name", key=value)`. Never log secrets;
+  credential-like keys are redacted, but don't rely on that.
+- Code, comments and documentation are in English. Digest content sent to
+  Telegram is Vietnamese.
+
+## Secrets
+
+Never commit credentials, keys or `.env` files. Application secrets live in the
+`configuration` table ([ADR 0005](docs/adr/0005-secrets-in-configuration-table.md)).
+If you leak a secret by mistake, rotate it first, then clean up the history.
