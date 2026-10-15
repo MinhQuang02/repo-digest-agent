@@ -16,4 +16,5 @@ and the old record's status is updated to point at it.
 | [0007](0007-digest-retries-and-resumable-delivery.md) | Digest retries and resumable delivery | Accepted |
 | [0008](0008-precompute-diffs-and-prefilter-in-hourly-sync.md) | Precompute diffs and prefilter in the hourly sync | Accepted |
 | [0009](0009-guide-tracks-its-own-sha.md) | The guide tracks its own SHA | Accepted |
-| [0010](0010-pydantic-ai-agent-harness.md) | Pydantic AI as the agent harness | Proposed |
+| [0010](0010-pydantic-ai-agent-harness.md) | Pydantic AI as the agent harness | Accepted |
+| [0011](0011-glm-imports-with-narrow-section-agents.md) | GLM 5.3 for imports, with narrow section agents | Accepted |

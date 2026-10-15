@@ -18,3 +18,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scripts/deploy.sh` for SSH + rsync deployment to the VM.
 - Documentation: architecture specification, deployment proposal, ADRs
   0001–0009, contributor guide, code of conduct and security policy.
+- Phase P0: survey and spike scripts (`scripts/p0/`), P0 report with
+  measurements and default parameters, ADR 0010 (Pydantic AI harness) and
+  ADR 0011 (GLM 5.3 imports with narrow section agents).

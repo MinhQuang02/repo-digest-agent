@@ -27,7 +27,7 @@ null, updated_at timestamptz not null)`:
 | `TELEGRAM_ADMIN_CHAT_ID` | worker |
 | `ANTHROPIC_API_KEY`, `OPUS_MODEL_ID` | worker |
 | `GLM_BASE_URL`, `GLM_API_KEY`, `GLM_API_FORMAT` (`openai` / `anthropic`), `GLM_MODEL_ID` | worker |
-| `IMPORT_MODEL_DEFAULT` (`opus` / `glm`) | worker |
+| `IMPORT_MODEL_DEFAULT` (`glm` by default, or `opus`; ADR 0011) | worker |
 | Tunables (concurrency limits, thresholds, size caps) | worker |
 
 - Each process loads the keys it needs once at startup into typed settings

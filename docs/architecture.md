@@ -19,7 +19,7 @@ a Vietnamese digest to a Telegram chat.
 | Background sync | Hourly and LLM-free: fetch the mirror, record activity, tags and releases, compute diffs of new commits and of commits removed by force-pushes ([ADR 0008](adr/0008-precompute-diffs-and-prefilter-in-hourly-sync.md)) |
 | Analysis | LLMs run only at cron time |
 | Reported | Technical changes, releases and tags, force-pushes (including temporary commits that were later overwritten). CI/build-only changes are not reported |
-| Models | Import and rebaseline: Claude Opus 5.5 through the Anthropic API (model id configurable, default `claude-opus-5-5`), or GLM 5.3. Group analysis, digest composition and guide updates: GLM 5.3 (internal, 1M context) |
+| Models | GLM 5.3 (GreenNode endpoint, OpenAI format) for everything by default: import and rebaseline ([ADR 0011](adr/0011-glm-imports-with-narrow-section-agents.md)), group analysis, digest composition, guide updates. Claude Opus 5.5 (Anthropic API, model id configurable, default `claude-opus-5-5`) is selectable for import and rebaseline |
 | Guide rebuild | Only on demand (`POST /subscriptions/{id}/rebaseline`) |
 | Cost | Guide quality takes priority over cost: no cost ceiling; limits exist only to stop runaway agent loops |
 | GitHub access | git over HTTPS for history, trees and file contents ([ADR 0002](adr/0002-git-mirrors-for-history-and-diffs.md)); REST/GraphQL for repository metadata, activity, pull requests, releases and cross-checks |
@@ -312,11 +312,14 @@ with a fixed structure and a size that stays stable over time.
 1. LLM-free preprocessing of the snapshot at `base_sha`: directory tree,
    languages, symbol outline, README and docs, `.gitattributes`, recent releases
    and pull requests.
-2. Selective exploration by the agent.
-3. Write each section → assemble → validate structure, size caps and the
-   existence of every path.
-4. Every intermediate result lives in staging, so a retry never calls the model
-   again for work already done.
+2. Narrow agents, each owning one or two sections, explore selectively from the
+   preprocessing map (ADR 0011).
+3. Each section is validated when it is saved (size bounds, minimum number of
+   cited paths, full paths that exist, no abbreviated notation); a rejected
+   section is fixed alone. The accepted sections are then assembled and the whole
+   guide is checked once more.
+4. Every intermediate result (preprocessing map, accepted sections) lives in
+   staging, so a retry never calls the model again for work already done.
 
 **Update after each digest**
 
@@ -331,16 +334,20 @@ with a fixed structure and a size that stays stable over time.
 
 ## 9. Agent harness
 
-**Proposed harness:** Pydantic AI for both Opus and GLM: it supports
-OpenAI-compatible and Anthropic-compatible endpoints, validates `output_type`
-with automatic retries, enforces `UsageLimits` and takes plain Python functions
-as tools. **Fallback:** Claude Agent SDK for the import run only (automatic
-compaction, subagents), usable only if GLM exposes an Anthropic-compatible
-endpoint. The P0 import spike on sglang decides, recorded in an ADR.
+**Harness:** Pydantic AI for both GLM and Opus
+([ADR 0010](adr/0010-pydantic-ai-agent-harness.md)), chosen after the P0 spike.
+Every run streams with an idle timeout, caps output per request, retries runaway
+responses individually, bounds its context and logs every response. GLM is
+reached through its OpenAI-format endpoint.
+
+**Import:** several narrow agents, each owning one or two guide sections, run
+from the shared preprocessing map, possibly in parallel, and save their sections
+through the validating `write_section` tool
+([ADR 0011](adr/0011-glm-imports-with-narrow-section-agents.md)).
 
 | Run | When | Model | Required context | Output (schema) |
 |---|---|---|---|---|
-| Guide creation | Import, rebaseline | Opus 5.5 (configurable) | Preprocessing map | Guide sections |
+| Guide creation | Import, rebaseline | GLM 5.3 (Opus 5.5 selectable), one agent per one or two sections | Preprocessing map | Guide sections, saved through `write_section` |
 | Group analysis (map) | Cron, for each new group that passes the prefilter | GLM 5.3 | Guide, group metadata, filtered file list | Importance, change type, breaking or not, 1–2 sentence Vietnamese summary, key files |
 | Digest composition (reduce) | After the map step | GLM 5.3 | Analyses of (checkpoint, HEAD], releases and tags, warnings | Digest sections + a list covering every group |
 | Guide update | After ack | GLM 5.3 | Guide, analyses just sent | Per-section patch list |
@@ -512,7 +519,6 @@ Each phase ends with a review before the next one starts.
 
 **Open questions**
 
-- GLM 5.3 endpoint format (P0).
 - Acceptable classification accuracy (P5).
 - Token caps per guide section (P3).
 - Raw report retention (default 30 days).

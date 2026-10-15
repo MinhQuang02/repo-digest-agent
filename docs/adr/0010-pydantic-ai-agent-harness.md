@@ -1,6 +1,6 @@
 # ADR 0010: Pydantic AI as the agent harness
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-10-15
 
 ## Context

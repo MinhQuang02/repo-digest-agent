@@ -1,7 +1,9 @@
 # P0 report: survey and spike
 
-Status: P0 measurements done; the harness spike stopped on a model-side problem
-(§4). Scripts live in `scripts/p0/` and print JSON, so every number here can be
+Status: closed on 2026-10-15. Outcomes: the measurements below, the default
+parameters (§5), [ADR 0010](adr/0010-pydantic-ai-agent-harness.md) (harness) and
+[ADR 0011](adr/0011-glm-imports-with-narrow-section-agents.md) (import model).
+Scripts live in `scripts/p0/` and print JSON, so every number here can be
 reproduced; working data is kept in `data/p0/` (git-ignored).
 
 ## 1. Git mirror costs
@@ -276,3 +278,37 @@ forced `tool_choice` on Opus 5.5, treats thinking as always on, knows that think
 blocks are bound to the conversation, and exposes effort, prompt caching, context
 management and extra request fields (used for the server-side refusal fallback).
 Opus 5.5 was not run in P0.
+
+## 5. Default parameters
+
+Starting values for P1–P4, all configurable; the source of each is in the
+sections above.
+
+| Area | Parameter | Default |
+|---|---|---|
+| Git mirror | Clone | bare, `--filter=blob:none`, single branch, no tags, `pack.threads=1` |
+| Git mirror | Concurrent clones / fetches per worker | 1 / 2 |
+| Git mirror | Maintenance | `gc.auto=0`, `fetch.writeCommitGraph=true`, nightly `git maintenance`, one mirror at a time |
+| Change detection | "Anything new?" check | ETag on the REST API (free on `304`) |
+| GitHub | PR association | GraphQL, 25 commits per query |
+| GitHub | Activity API | `per_page=100`, dedupe by `id` and by (`before`, `after`) |
+| GLM | API format, model | `openai`, `z-ai/glm-5.3` |
+| GLM | Requests | streamed; idle (read) timeout 90 s; SDK retries 4 |
+| GLM | Output cap per request | 16,000 tokens |
+| GLM | Runaway response (no text, no tool call, `finish_reason=length`) | retry that request only, with a nudge; counts against 10 output retries |
+| Agent | Context | tool outputs older than 10 messages, and longer than 600 characters, replaced by a stub |
+| Agent | Tool output caps | 40,000 characters per call; `read_file` at most 800 lines; `search_code` 20 matches per file, 200 lines |
+| Agent | Run limits (loop guards only) | 250 requests, 500 tool calls |
+| Guide | Preprocessing map | Python outline without vendored code, benchmarks, docs, examples or tests; at most 700 files and 8 names per file (~38k tokens on sglang) |
+| Guide | Section bounds | at least 120 tokens and 2 existing cited paths; caps as in `scripts/p0/spike_import.py`, tuned in P3 |
+| Guide | Import agents | one per one or two sections (ADR 0011) |
+
+## 6. Proposals awaiting approval
+
+Not yet applied to the ADRs or the specification:
+
+1. **Monthly re-clone of each mirror** (ADR 0002): fetched blobs make mirrors grow
+   (~3 MiB/day on sglang) and `git gc` never drops them.
+2. **VM disk of at least 60 GB, preferably 100 GB**, for about 75 subscriptions.
+3. **Ref-chain check (P2):** a gap in the Activity API chain that git shows to be a
+   fast-forward is recorded but not alerted on; only non-fast-forward gaps warn.
