@@ -16,6 +16,8 @@ DEPLOY_PORT="${DEPLOY_PORT:-22}"
 DEPLOY_KEY="${DEPLOY_KEY:-}"
 DEPLOY_ROOT="${DEPLOY_ROOT:-/srv/repo-digest}"
 DEPLOY_COMPOSE="${DEPLOY_COMPOSE:-sudo docker compose}"
+# Optional subset of services to start, e.g. "postgres migrate" before configuration exists.
+DEPLOY_SERVICES="${DEPLOY_SERVICES:-}"
 
 # rsync --delete below must never point at anything but the app directory.
 if [[ "$DEPLOY_ROOT" != /* || "$DEPLOY_ROOT" != *repo-digest* ]]; then
@@ -44,5 +46,5 @@ rsync -az --delete \
 
 echo "==> Building and starting containers"
 "${ssh_cmd[@]}" "$target" \
-  "cd '$app_dir' && $DEPLOY_COMPOSE --env-file '$DEPLOY_ROOT/.env' up -d --build --remove-orphans \
+  "cd '$app_dir' && $DEPLOY_COMPOSE --env-file '$DEPLOY_ROOT/.env' up -d --build --remove-orphans $DEPLOY_SERVICES \
    && $DEPLOY_COMPOSE --env-file '$DEPLOY_ROOT/.env' ps"

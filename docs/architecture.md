@@ -117,7 +117,7 @@ time (per-subscription lock). Jobs run only for `ACTIVE` subscriptions, except
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/subscriptions` | Create. `202` + `id`, state `IMPORTING`. If the (repository, chat) pair exists: `200` with the existing subscription, unchanged |
+| `POST` | `/subscriptions` | Create. `202` + `id` (an integer), state `IMPORTING`. If the (repository, chat) pair exists: `200` with the existing subscription, unchanged |
 | `GET` | `/subscriptions` | List |
 | `GET` | `/subscriptions/{id}` | State, `next_run_at`, last checkpoint, last run result |
 | `PATCH` | `/subscriptions/{id}` | Change cron, time zone, chat or forum topic (re-validated) |
@@ -136,7 +136,14 @@ Checks on create:
 2. The cron expression is valid and the time zone is an IANA name.
 3. The bot can post a confirmation message to `telegram_chat_id` (and to
    `telegram_thread_id` for forum topics, optional). Users obtain the chat id
-   from their own group after adding the bot.
+   from their own group after adding the bot. The message is sent inside the
+   database transaction that creates the subscription: if it fails, nothing is
+   stored.
+
+Errors are `422` for invalid input or failed checks (the message says which),
+`404` for unknown subscriptions, `409` when the action does not fit the
+subscription's state (for example `run` while importing) or a chat already has
+the repository, and `502` when GitHub cannot be reached.
 
 ```bash
 curl -X POST http://<host>/subscriptions -H 'Content-Type: application/json' -d '{
@@ -178,7 +185,8 @@ single-branch clone without tags
 
 - `GET /repos/{o}/{r}/activity?ref=<default branch>&direction=desc&per_page=100`,
   paginated with the cursor in the `Link` header.
-- Every event is stored, keyed by `id`.
+- Every event is stored, keyed by `id`; events repeating the same (`before`,
+  `after`) pair are duplicates.
 - For each `force_push`, the worker fetches `before` by SHA and pins it. Commits
   reachable from `before` but not from `after` are the removed (possibly
   temporary) commits; their diffs are computed immediately, before GitHub can
@@ -259,7 +267,7 @@ Goal: no change is ever missed silently. Every gap is detected and reported.
 
 | Check | How | On mismatch |
 |---|---|---|
-| Ref chain | Each activity event's `before` equals the previous event's `after`; the chain links the checkpoint SHA to HEAD | Warn |
+| Ref chain | Each activity event's `before` equals the previous event's `after`; the chain links the checkpoint SHA to HEAD. A gap that git shows to be a fast-forward is only recorded (the graph already covers its commits) | Warn on gaps that are not fast-forwards |
 | Pagination overlap | A previously stored event must be seen again; the stop mark is moved back a few minutes for clock skew; dedupe by `id` | Warn |
 | Independent commit count | `compare/{checkpoint}...{HEAD}`: `status`, `ahead_by`, `behind_by` match `added` / `removed` | No ack, retry |
 | Diff statistics | File count and net lines (additions − deletions) match GitHub's per-commit numbers; additions and deletions are not compared separately because diff algorithms differ | Flag the commit |

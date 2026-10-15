@@ -64,3 +64,6 @@ def configure_logging(level: LogLevel = "INFO", fmt: LogFormat = "json") -> None
     for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
         logging.getLogger(name).handlers.clear()
         logging.getLogger(name).propagate = True
+    # HTTP clients log request URLs at INFO; Telegram URLs contain the bot token.
+    for name in ("httpx", "httpx2", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)

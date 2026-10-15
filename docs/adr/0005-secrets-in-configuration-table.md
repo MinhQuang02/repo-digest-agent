@@ -27,15 +27,16 @@ null, updated_at timestamptz not null)`:
 | `TELEGRAM_ADMIN_CHAT_ID` | worker |
 | `ANTHROPIC_API_KEY`, `OPUS_MODEL_ID` | worker |
 | `GLM_BASE_URL`, `GLM_API_KEY`, `GLM_API_FORMAT` (`openai` / `anthropic`), `GLM_MODEL_ID` | worker |
-| `IMPORT_MODEL_DEFAULT` (`glm` by default, or `opus`; ADR 0011) | worker |
+| `IMPORT_MODEL_DEFAULT` (`glm` by default, or `opus`; ADR 0011) | api, worker |
 | Tunables (concurrency limits, thresholds, size caps) | worker |
 
 - Each process loads the keys it needs once at startup into typed settings
   (secret values wrapped so they never print). Missing required keys stop the
   process with the list of missing **names**. Changes take effect after a
   restart.
-- The api loads only `GITHUB_TOKEN` and `TELEGRAM_BOT_TOKEN`. In P1 this is
-  enforced with separate Postgres roles: the api role can read only those rows.
+- The api loads only `GITHUB_TOKEN`, `TELEGRAM_BOT_TOKEN` and the non-secret
+  `IMPORT_MODEL_DEFAULT`, through the `api_configuration` view. Its database role
+  (a member of `digest_api`) can read that view but not the `configuration` table.
 - The operator inserts and rotates values with `psql`. Values never appear in
   migrations, fixtures, logs or the repository.
 

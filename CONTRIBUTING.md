@@ -23,6 +23,7 @@ cp .env.example .env  # local bootstrap settings (git-ignored)
 | `make test` | Unit tests |
 | `make test-integration` | Tests marked `integration` (need local services) |
 | `make check` | lint + typecheck + unit tests |
+| `make check-all` | `make check` + integration tests (needs Docker) |
 
 A change is ready for review only when `make check` passes. The pre-commit hooks
 run the same tools on staged files, plus basic hygiene checks (private keys,
@@ -35,8 +36,10 @@ large files, trailing whitespace) and a `uv.lock` consistency check.
 - `tests/unit/` must not touch the network, Docker or a database. Mock HTTP with
   [respx](https://lundberg.github.io/respx/), and build throwaway git
   repositories in `tmp_path` for git-related code.
-- `tests/integration/` holds tests that need real services; mark them with
-  `@pytest.mark.integration`.
+- `tests/integration/` holds tests that need real services. They start a
+  throwaway Postgres in Docker through testcontainers and are marked
+  `integration` automatically; run them with `make test-integration`, or
+  everything with `make check-all`.
 - `tests/fixtures/` holds recorded GitHub responses. Strip tokens and any
   personal data before committing a fixture.
 

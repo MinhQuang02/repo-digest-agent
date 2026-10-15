@@ -1,20 +1,27 @@
-"""Bootstrap settings read from the environment (or a local ``.env`` file).
+"""Configuration in two layers (ADR 0005).
 
-Only what a process needs before it can reach Postgres lives here. Application
-secrets (GitHub, Telegram and LLM credentials) are stored in the
-``configuration`` table and loaded at startup; see
-``docs/adr/0005-secrets-in-configuration-table.md``.
+``Settings`` holds the bootstrap values read from the environment (or a local
+``.env`` file): only what a process needs before it can reach Postgres.
+Application secrets and tunables are rows of the ``configuration`` table, loaded
+once at startup into ``ApiConfig`` (api) or ``WorkerConfig`` (worker). The api
+reads them through the ``api_configuration`` view, which exposes only its keys.
 """
 
+from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 LogFormat = Literal["json", "console"]
+
+# Keys the api may read: its two tokens and one non-secret default.
+API_CONFIG_KEYS = ("GITHUB_TOKEN", "TELEGRAM_BOT_TOKEN", "IMPORT_MODEL_DEFAULT")
 
 
 class Settings(BaseSettings):
@@ -36,3 +43,59 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
+
+
+class ConfigError(RuntimeError):
+    """Configuration rows are missing or invalid. Messages name keys, never values."""
+
+
+class ApiConfig(BaseModel):
+    """What the api needs: the tokens of the synchronous checks, the default import model."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    github_token: SecretStr
+    telegram_bot_token: SecretStr
+    import_model_default: Literal["glm", "opus"] = "glm"
+
+
+class WorkerConfig(ApiConfig):
+    """Everything the worker needs. LLM settings are optional until phases P3/P4."""
+
+    telegram_admin_chat_id: int
+    anthropic_api_key: SecretStr | None = None
+    opus_model_id: str = "claude-opus-5-5"
+    glm_base_url: str | None = None
+    glm_api_key: SecretStr | None = None
+    glm_api_format: Literal["openai", "anthropic"] = "openai"
+    glm_model_id: str = "z-ai/glm-5.3"
+    # Tunables
+    max_concurrent_jobs: int = Field(default=2, ge=1, le=32)
+    poll_interval_seconds: float = Field(default=30.0, gt=0)
+    sync_interval_minutes: int = Field(default=60, ge=5)
+    job_lease_minutes: int = Field(default=30, ge=1)
+    heartbeat_cron: str = "0 9 * * *"
+    heartbeat_timezone: str = "Asia/Ho_Chi_Minh"
+
+
+def config_from_rows[T: ApiConfig](model: type[T], rows: Mapping[str, str]) -> T:
+    """Build a config model from ``configuration`` rows; keys are case-insensitive."""
+    data = {key.lower(): value for key, value in rows.items() if key.lower() in model.model_fields}
+    try:
+        return model.model_validate(data)
+    except ValidationError as exc:
+        problems = sorted(
+            f"{str(err['loc'][0]).upper()} ({err['type']})"
+            for err in exc.errors(include_input=False, include_url=False)
+        )
+        raise ConfigError("invalid or missing configuration keys: " + ", ".join(problems)) from None
+
+
+async def load_api_config(session: AsyncSession) -> ApiConfig:
+    rows = await session.execute(text("SELECT key, value FROM api_configuration"))
+    return config_from_rows(ApiConfig, {str(key): str(value) for key, value in rows})
+
+
+async def load_worker_config(session: AsyncSession) -> WorkerConfig:
+    rows = await session.execute(text("SELECT key, value FROM configuration"))
+    return config_from_rows(WorkerConfig, {str(key): str(value) for key, value in rows})

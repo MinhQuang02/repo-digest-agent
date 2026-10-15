@@ -1,7 +1,7 @@
 .DEFAULT_GOAL := help
 UV ?= uv
 
-.PHONY: help install lint format typecheck test test-integration check run-api run-worker migrate deploy
+.PHONY: help install lint format typecheck test test-integration check check-all db-up db-down run-api run-worker migrate deploy vm-config
 
 help: ## List available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-18s %s\n", $$1, $$2}'
@@ -27,7 +27,15 @@ test: ## Run unit tests
 test-integration: ## Run integration tests (need local Postgres/Docker)
 	$(UV) run pytest -m integration
 
-check: lint typecheck test ## Run every local check
+check: lint typecheck test ## Run lint, type-check and unit tests
+
+check-all: check test-integration ## Also run the integration tests (needs Docker)
+
+db-up: ## Start the local development Postgres (compose.dev.yaml)
+	docker compose -f compose.dev.yaml up -d --wait
+
+db-down: ## Stop the local development Postgres (data is kept)
+	docker compose -f compose.dev.yaml down
 
 run-api: ## Run the API locally (reads .env)
 	$(UV) run python -m repo_digest.api
@@ -40,3 +48,6 @@ migrate: ## Apply database migrations to DATABASE_URL
 
 deploy: ## Sync code to the VM and restart the stack (see docs/deployment.md)
 	./scripts/deploy.sh
+
+vm-config: ## Set a configuration value on the VM, read without echo: make vm-config KEY=NAME
+	./scripts/vm-set-config.sh $(KEY)

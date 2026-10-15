@@ -44,9 +44,9 @@ independence is preferred over disk savings.
 1. **Smallest useful clone:** `git clone --bare --filter=blob:none
    --single-branch --no-tags`. Only commits and trees are downloaded; blobs are
    fetched on demand, in batches, only for files whose content is needed.
-2. **No work when nothing changed:** the hourly sync first checks HEAD (ETag on
-   the API, where `304` costs no quota, or `git ls-remote`) and skips the fetch
-   when it has not moved. Fetches request the exact observed SHA of the default
+2. **No work when nothing changed:** the hourly sync first checks HEAD with an
+   ETag on the REST API (`304` costs no quota; `git ls-remote` proved slow and
+   erratic in P0) and skips the fetch when it has not moved. Fetches request the exact observed SHA of the default
    branch only.
 3. **Global concurrency limits in the worker:** by default one clone and two
    fetches at a time (configurable). Imports queue instead of cloning in
@@ -63,10 +63,16 @@ independence is preferred over disk savings.
    are exported as metrics.
 7. **Short-lived workspaces:** snapshots are extracted per run and deleted when
    the run ends.
+8. **Monthly re-clone:** fetched blobs make a mirror grow (about 3 MiB a day on
+   sglang in P0) and `git gc` never drops them, so the maintenance job re-clones
+   each mirror once a month into a new directory and swaps it in. Checkpoint
+   commits are fetched again by SHA if needed; diffs of force-pushed commits were
+   stored when they were first seen.
 
-Phase P0 measures clone time, size and peak memory for sglang and for a
+Phase P0 measured clone time, size and peak memory for sglang and for a
 repository of about 50k commits, plus fetch time, lazy blob fetching and
-snapshot extraction, and sets the defaults above from those numbers.
+snapshot extraction; the defaults above come from those numbers
+([P0 report](../p0-report.md)).
 
 ## Consequences
 

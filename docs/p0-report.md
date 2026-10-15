@@ -303,9 +303,10 @@ sections above.
 | Guide | Section bounds | at least 120 tokens and 2 existing cited paths; caps as in `scripts/p0/spike_import.py`, tuned in P3 |
 | Guide | Import agents | one per one or two sections (ADR 0011) |
 
-## 6. Proposals awaiting approval
+## 6. Proposals approved after P0
 
-Not yet applied to the ADRs or the specification:
+Approved on 2026-10-15 and applied to ADR 0002, `architecture.md` and
+`deployment.md`:
 
 1. **Monthly re-clone of each mirror** (ADR 0002): fetched blobs make mirrors grow
    (~3 MiB/day on sglang) and `git gc` never drops them.

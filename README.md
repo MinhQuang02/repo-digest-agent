@@ -5,9 +5,9 @@ cron schedule, posts a Vietnamese digest of the technical changes on the default
 branch to a Telegram chat: notable pull requests, releases and tags, breaking
 changes, and force-pushes that rewrote history.
 
-> **Status:** pre-alpha. The project skeleton is in place; features land phase
-> by phase (see the [roadmap](docs/architecture.md#16-roadmap)). The API below
-> describes the target interface.
+> **Status:** pre-alpha. Phase P1 (foundation) is done: the API, scheduler, job
+> queue and Telegram integration run, while imports and digests are placeholders
+> until phases P2–P4 (see the [roadmap](docs/architecture.md#16-roadmap)).
 
 ## Features
 
@@ -64,7 +64,10 @@ Requirements: Python 3.12, [uv](https://docs.astral.sh/uv/), GNU make, Docker.
 ```bash
 make install          # install dependencies and pre-commit hooks
 cp .env.example .env  # bootstrap settings
-make check            # lint + type-check + unit tests
+make db-up            # Postgres in Docker
+make migrate          # database schema
+uv run repo-digest-manage set-config TELEGRAM_BOT_TOKEN   # see Configuration
+make check-all        # lint, type-check, unit and integration tests
 make run-api          # http://127.0.0.1:8000/healthz
 make run-worker
 ```
@@ -87,7 +90,10 @@ Credentials and tunables (GitHub token, Telegram bot token and admin chat, LLM
 endpoints and keys, model ids) are stored in the `configuration` table in
 Postgres and loaded at startup
 ([ADR 0005](docs/adr/0005-secrets-in-configuration-table.md)). They are never
-read from files in the repository.
+read from files in the repository. Set them with `repo-digest-manage set-config
+KEY` (value from stdin or a hidden prompt), or on the VM with
+`make vm-config KEY=...`; `repo-digest-manage list-config` shows the keys that
+are set, never their values.
 
 ## API
 
