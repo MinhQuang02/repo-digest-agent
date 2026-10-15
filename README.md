@@ -1,93 +1,134 @@
-# repo-digest-agent
+# Repo Digest Agent
 
+Repo Digest Agent watches public GitHub repositories and, on each subscription's
+cron schedule, posts a Vietnamese digest of the technical changes on the default
+branch to a Telegram chat: notable pull requests, releases and tags, breaking
+changes, and force-pushes that rewrote history.
 
+> **Status:** pre-alpha. The project skeleton is in place; features land phase
+> by phase (see the [roadmap](docs/architecture.md#16-roadmap)). The API below
+> describes the target interface.
 
-## Getting started
+## Features
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+- **Nothing missed silently.** Changes are derived from the commit graph, never
+  from dates, and every digest is cross-checked against GitHub. Any gap is
+  reported in the digest and to an admin channel.
+- **Force-push aware.** Hourly LLM-free syncs record GitHub activity, so commits
+  that were pushed and then overwritten are still reported.
+- **Project-aware analysis.** An LLM-written project guide gives the agent
+  context about the repository; the agent verifies details with read-only code
+  tools in a network-less sandbox.
+- **Short, prioritized digests.** Ideally one Telegram message and never more
+  than three, covering breaking changes, security fixes, features and
+  significant fixes. Everything else becomes a single count with a compare link.
+- **Independent subscriptions.** Each (repository, chat) pair has its own
+  mirror, guide, checkpoints and schedule.
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+## Architecture
 
-## Add your files
-
-- [ ] [Create](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#create-a-file) or [upload](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#upload-a-file) files
-- [ ] [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
-
+```text
+            curl (internal users)
+                     │
+                     ▼
+            ┌─────────────────┐  repository and chat checks
+            │  api (FastAPI)  │─────────────▶ GitHub, Telegram (create / patch only)
+            └────────┬────────┘
+                     │ subscriptions, jobs
+                     ▼
+            ┌─────────────────┐
+            │    Postgres     │  state · job queue · configuration
+            └────────┬────────┘
+                     │ claim jobs (FOR UPDATE SKIP LOCKED)
+                     ▼
+            ┌─────────────────┐  git + REST/GraphQL ──▶ GitHub
+            │ worker (asyncio)│  Anthropic / GLM    ──▶ LLMs
+            │ scheduler, jobs │  Bot API            ──▶ Telegram
+            └───┬─────────┬───┘
+     Unix socket│         │files
+                ▼         ▼
+     ┌─────────────┐   $DATA_DIR/subscriptions/<id>/
+     │  sandbox    │   mirror.git · guide/ · staging/ · reports/
+     │ no network  │◀─ workspaces/ (mounted read-only)
+     └─────────────┘
 ```
-cd existing_repo
-git remote add origin https://git.vngcloud.tech/minhpq3/repo-digest-agent.git
-git branch -M master
-git push -uf origin master
+
+Read more in [docs/architecture.md](docs/architecture.md), the
+[architecture decision records](docs/adr/README.md) and
+[docs/deployment.md](docs/deployment.md).
+
+## Quickstart (development)
+
+Requirements: Python 3.12, [uv](https://docs.astral.sh/uv/), GNU make, Docker.
+
+```bash
+make install          # install dependencies and pre-commit hooks
+cp .env.example .env  # bootstrap settings
+make check            # lint + type-check + unit tests
+make run-api          # http://127.0.0.1:8000/healthz
+make run-worker
 ```
 
-## Integrate with your tools
+`make help` lists every target.
 
-- [ ] [Set up project integrations](http://git.vngcloud.tech/minhpq3/repo-digest-agent/-/settings/integrations)
+## Configuration
 
-## Collaborate with your team
+Bootstrap settings come from the environment (or `.env`); see
+[`.env.example`](.env.example):
 
-- [ ] [Invite team members and collaborators](https://docs.gitlab.com/ee/user/project/members/)
-- [ ] [Create a new merge request](https://docs.gitlab.com/ee/user/project/merge_requests/creating_merge_requests.html)
-- [ ] [Automatically close issues from merge requests](https://docs.gitlab.com/ee/user/project/issues/managing_issues.html#closing-issues-automatically)
-- [ ] [Enable merge request approvals](https://docs.gitlab.com/ee/user/project/merge_requests/approvals/)
-- [ ] [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+| Variable | Purpose |
+|---|---|
+| `DATABASE_URL` | SQLAlchemy async URL of Postgres |
+| `DATA_DIR` | Root of per-subscription data |
+| `LOG_LEVEL`, `LOG_FORMAT` | `INFO` / `json` by default |
+| `API_HOST`, `API_PORT` | API bind address |
 
-## Test and Deploy
+Credentials and tunables (GitHub token, Telegram bot token and admin chat, LLM
+endpoints and keys, model ids) are stored in the `configuration` table in
+Postgres and loaded at startup
+([ADR 0005](docs/adr/0005-secrets-in-configuration-table.md)). They are never
+read from files in the repository.
 
-Use the built-in continuous integration in GitLab.
+## API
 
-- [ ] [Get started with GitLab CI/CD](https://docs.gitlab.com/ee/ci/quick_start/)
-- [ ] [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/ee/user/application_security/sast/)
-- [ ] [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/ee/topics/autodevops/requirements.html)
-- [ ] [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/ee/user/clusters/agent/)
-- [ ] [Set up protected environments](https://docs.gitlab.com/ee/ci/environments/protected_environments.html)
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/subscriptions` | Create a subscription (`202`, state `IMPORTING`) |
+| `GET` | `/subscriptions` | List subscriptions |
+| `GET` | `/subscriptions/{id}` | State, next run, last checkpoint, last result |
+| `PATCH` | `/subscriptions/{id}` | Change cron, time zone or chat |
+| `DELETE` | `/subscriptions/{id}` | Stop and delete all data of a subscription |
+| `POST` | `/subscriptions/{id}/rebaseline` | Rebuild the project guide (`opus` / `glm`) |
+| `POST` | `/subscriptions/{id}/retry` | Retry a failed import |
+| `POST` | `/subscriptions/{id}/run` | Run a digest now (testing) |
+| `GET` | `/healthz` | Liveness probe |
 
-***
+```bash
+# Subscribe a Telegram group to sglang, every day at 08:00 Vietnam time
+curl -X POST http://<host>/subscriptions -H 'Content-Type: application/json' -d '{
+  "repo_url": "https://github.com/sgl-project/sglang",
+  "cron": "0 8 * * *",
+  "timezone": "Asia/Ho_Chi_Minh",
+  "telegram_chat_id": "-1001234567890",
+  "import_model": "opus"
+}'
 
-# Editing this README
+# Check its state
+curl http://<host>/subscriptions/<id>
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+# Rebuild its project guide with GLM
+curl -X POST http://<host>/subscriptions/<id>/rebaseline \
+  -H 'Content-Type: application/json' -d '{"model": "glm"}'
+```
 
-## Suggestions for a good README
-
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
-
-## Name
-Choose a self-explaining name for your project.
-
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
-
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
-
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
-
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
-
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
-
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
-
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+The schedule may run at most once per local day: the minute and hour fields must
+be single values ([ADR 0006](docs/adr/0006-cron-at-most-once-per-local-day.md)).
 
 ## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
-
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
-
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+See [CONTRIBUTING.md](CONTRIBUTING.md) and the [Code of Conduct](CODE_OF_CONDUCT.md).
+Report security issues as described in [SECURITY.md](SECURITY.md).
 
 ## License
-For open source projects, say how it is licensed.
 
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+[Apache License 2.0](LICENSE).

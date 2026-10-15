@@ -1,0 +1,15 @@
+.git/
+.venv/
+.idea/
+.vscode/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+__pycache__/
+/data/
+*.pem
+*.key
+.env
+.env.*
+.deploy.env
+prompt.md
