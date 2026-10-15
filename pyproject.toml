@@ -37,6 +37,13 @@ dev = [
     "respx>=0.23.1",
     "ruff>=0.17.0",
 ]
+# P0 survey and harness spike (scripts/p0/).
+spike = [
+    "pydantic-ai-slim[anthropic,openai]>=2.56.0",
+]
+
+[tool.uv]
+default-groups = ["dev", "spike"]
 
 [build-system]
 requires = ["uv_build>=0.12.21,<0.13.0"]
@@ -71,6 +78,8 @@ select = [
 [tool.ruff.lint.per-file-ignores]
 # Asserts and fake credentials are expected in tests.
 "tests/**" = ["S101", "S105", "S106"]
+# Survey and spike scripts shell out to git and print reports.
+"scripts/**" = ["S603", "S607", "T201"]
 
 [tool.ruff.format]
 docstring-code-format = true
@@ -79,7 +88,7 @@ docstring-code-format = true
 python_version = "3.12"
 strict = true
 mypy_path = "src"
-files = ["src", "tests"]
+files = ["src", "tests", "scripts"]
 plugins = ["pydantic.mypy"]
 warn_unreachable = true
 
