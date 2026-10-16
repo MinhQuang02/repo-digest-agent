@@ -26,6 +26,7 @@ from repo_digest.agent.models import ModelDownError, check_model
 from repo_digest.agent.tools import CODE_TOOLS, CodeDeps, wrap_data
 from repo_digest.config import WorkerConfig
 from repo_digest.digest.groups import ChangeGroup
+from repo_digest.digest.text import text_problems
 from repo_digest.gitmirror.mirror import GitError, Mirror
 from repo_digest.sandbox.client import SandboxClient
 from repo_digest.tracking.noise import matches_any
@@ -33,6 +34,7 @@ from repo_digest.tracking.noise import matches_any
 log = structlog.get_logger(__name__)
 
 DIFF_PAGE = 30_000  # characters per get_diff page
+MAX_SUMMARY = 400  # characters
 Category = Literal[
     "breaking", "security", "api", "feature", "fix", "performance", "refactor", "docs",
     "tests", "build", "dependencies", "other",
@@ -57,9 +59,9 @@ class GroupAnalysisResult(BaseModel):
         "deployments (removed or renamed APIs, flags, defaults, formats)."
     )
     summary: str = Field(
-        max_length=400,
-        description="One or two sentences in Vietnamese, keeping English technical terms "
-        "(API, flag, kernel, model names). What changed and why it matters. No links.",
+        description=f"One or two complete sentences in Vietnamese (at most {MAX_SUMMARY} "
+        "characters), keeping English technical terms (API, flag, kernel, model names). What "
+        "changed and why it matters. No links.",
     )
     key_files: list[str] = Field(
         max_length=5, description="Up to five full paths of the most important changed files."
@@ -147,6 +149,7 @@ def check_analysis(result: GroupAnalysisResult, group: ChangeGroup) -> list[str]
         problems.append("the summary is empty")
     if re.search(r"https?://", result.summary):
         problems.append("the summary must not contain links")
+    problems += text_problems("the summary", result.summary, MAX_SUMMARY)
     changed = {f["path"] for f in group.files} | {f.get("old_path") for f in group.files}
     unknown = [p for p in result.key_files if p not in changed]
     if unknown:

@@ -54,6 +54,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the digest and reported to the admin channel.
   - A commit count GitHub cannot confirm (comparison failed) is sent from the
     third attempt with a note; a real mismatch is still never sent.
+  - Composition and the guide update are run again at once after a failure (a
+    dropped connection, an output that never passed its checks), up to three runs
+    with a model probe in between, like group analyses.
+  - Text limits (summary 400, digest line 350, hint 100 characters) are checked by
+    the validators with a "rewrite it shorter, never cut it" instruction, and
+    cut-off texts (open bracket, dangling separator) are sent back: the schema
+    limits made GLM cut lines mid-sentence.
   - API documentation for testing: an overview with the test flow, a summary,
     description and documented errors for every endpoint, field descriptions and
     ready-made request examples in Swagger UI (`/docs`, "Try it out" enabled).

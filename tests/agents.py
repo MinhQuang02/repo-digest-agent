@@ -40,7 +40,8 @@ class ScriptedGuideModel:
         self.gate: asyncio.Event | None = None  # when set, every request waits for it
         self.update_delay = 0.0  # seconds each guide-update request takes
         self.failing_groups: set[str] = set()  # group keys whose analysis always fails
-        self.compose_fails = False
+        self.compose_failures = 0  # composition requests that fail before one succeeds
+        self.update_failures = 0  # guide-update requests that fail before one succeeds
         self.down = False  # every request fails, as with an unreachable endpoint
         self.hang = False  # every request waits forever, as with a silent endpoint
         self.before_analysis: Callable[[], object] | None = None  # runs on analysis requests
@@ -80,13 +81,17 @@ class ScriptedGuideModel:
         if info.output_tools and "<current_guide>" in prompt:
             self.requests["guide-update"] += 1
             await asyncio.sleep(self.update_delay)
+            if self.update_failures > 0:
+                self.update_failures -= 1
+                raise ConnectionError("peer closed connection")
             yield _final(info, {"updates": [
                 {"section": "recent_changes", "markdown": SECTION_TEXT, "reason": "new changes"},
             ]})  # fmt: skip
             return
         if info.output_tools and "<analyses>" in prompt:
             self.requests["compose"] += 1
-            if self.compose_fails:
+            if self.compose_failures > 0:
+                self.compose_failures -= 1
                 raise RuntimeError("scripted compose failure")
             rows = json.loads(prompt.split("<analyses>")[1].split("</analyses>")[0])
             notable = [r["key"] for r in rows if r["importance"] != "low"]

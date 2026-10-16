@@ -306,7 +306,7 @@ async def test_composition_falls_back_to_the_analyses_after_retries(
     sub = await imported(services, mock_http)
     feature = github.origin.commit("feat: x (#1)", {"python/x.py": "x = 1\n"})
     github.pull_request(1, feature)
-    guide_model.compose_fails = True
+    guide_model.compose_failures = 1000
 
     with pytest.raises(Exception):  # noqa: B017, PT011 - the model keeps failing
         await handle(services, await new_job(services, sub, JobKind.DIGEST, attempt=4))
@@ -329,7 +329,7 @@ async def test_the_last_attempt_before_the_next_run_always_delivers(
     sub = await imported(services, mock_http)
     feature = github.origin.commit("feat: x (#1)", {"python/x.py": "x = 1\n"})
     github.pull_request(1, feature)
-    guide_model.compose_fails = True
+    guide_model.compose_failures = 1000
     async with services.sessions() as session, session.begin():
         row = await session.get(Subscription, sub.id)
         assert row is not None
@@ -496,6 +496,26 @@ async def test_the_last_attempt_is_decided_when_the_failure_happens(
     text = sent_texts(mock_http, CHAT)[-1]
     assert "1 thay đổi (1 commit), chưa phân tích được hết nội dung" in text
     assert "1 thay đổi chưa phân tích được, chỉ được đếm (#1)" in text
+
+
+async def test_a_dropped_connection_is_retried_at_once_in_compose_and_guide_update(
+    services: Services,
+    mock_http: respx.MockRouter,
+    github: FakeGitHub,
+    guide_model: ScriptedGuideModel,
+) -> None:
+    sub = await imported(services, mock_http)
+    feature = github.origin.commit("feat: x (#1)", {"python/x.py": "x = 1\n"})
+    github.pull_request(1, feature)
+    guide_model.compose_failures = 1
+    guide_model.update_failures = 1
+
+    outcome = await handle(services, await new_job(services, sub, JobKind.DIGEST, attempt=1))
+
+    assert "✨ <b>Tính năng mới</b>" in sent_texts(mock_http, CHAT)[-1]  # same attempt
+    assert guide_model.requests["compose"] == 2
+    assert guide_model.requests["guide-update"] == 2
+    assert outcome.details["guide"]["changes"][0]["section"] == "recent_changes"
 
 
 async def test_digest_retries_stop_an_hour_before_the_next_run(

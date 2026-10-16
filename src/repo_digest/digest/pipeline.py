@@ -23,6 +23,7 @@
 """
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -248,9 +249,12 @@ async def _produce(
             if draft is None and analyses:
                 titles = {g.key: (g.pull_request or {}).get("title", "") for g in analysed}
                 try:
-                    draft, stats["compose"] = await compose(
-                        model, settings, repo=info.repo, analyses=analyses, titles=titles,
-                        context=_context_line(digest),
+                    draft, stats["compose"] = await _retrying(
+                        services, model, settings, "compose",
+                        lambda: compose(
+                            model, settings, repo=info.repo, analyses=analyses, titles=titles,
+                            context=_context_line(digest),
+                        ),
                     )  # fmt: skip
                 except Exception as exc:
                     await check_model(model, settings, services.config)  # dead, or a bad answer?
@@ -467,19 +471,27 @@ async def _update_guide(
         )
         limit = config.guide_update_timeout_seconds  # None: no limit (the default)
         await check_model(model, settings, config)  # a dead model fails fast here
+
+        async def one_update() -> tuple[dict[str, str], list[dict[str, str]]]:
+            deps.tools_used = 0
+            new_sections, changes = await update_guide(
+                model, settings, deps, repo=info.repo, old_sha=version.sha,
+                new_sha=digest.pending_sha, sections=sections, analyses=analyses,
+                rewritten=list(digest.report.get("removed") or []), root=workspace,
+            )  # fmt: skip
+            if problems := check_guide(workspace, new_sections):
+                raise RuntimeError("updated guide failed its check: " + "; ".join(problems)[:500])
+            return new_sections, changes
+
         try:
             async with asyncio.timeout(limit):
-                new_sections, changes = await update_guide(
-                    model, settings, deps, repo=info.repo, old_sha=version.sha,
-                    new_sha=digest.pending_sha, sections=sections, analyses=analyses,
-                    rewritten=list(digest.report.get("removed") or []), root=workspace,
-                )  # fmt: skip
+                new_sections, changes = await _retrying(
+                    services, model, settings, "guide-update", one_update
+                )
         except TimeoutError:
             raise RuntimeError(
                 f"no valid update within {limit} s ({deps.stats.requests} responses)"
             ) from None
-        if problems := check_guide(workspace, new_sections):
-            raise RuntimeError("updated guide failed its check: " + "; ".join(problems)[:500])
     finally:
         if own:
             await remove_workspace(workspace)
@@ -559,6 +571,31 @@ async def _analyse(
             )
 
     return await analyze_groups(run, guide, todo, save)
+
+
+async def _retrying[T](
+    services: "Services",
+    model: Model,
+    settings: ModelSettings,
+    label: str,
+    run: Callable[[], Awaitable[T]],
+) -> T:
+    """Run an agent step again after a failure (a dropped connection, an output that
+    never passed its checks), up to ``GUIDE_AGENT_ATTEMPTS`` times, probing the model
+    in between: a dead model ends it at once (``ModelDownError``)."""
+    attempts = services.config.guide_agent_attempts
+    for attempt in range(1, attempts + 1):
+        try:
+            return await run()
+        except ModelDownError:
+            raise
+        except Exception as exc:
+            if attempt == attempts:
+                raise
+            error = f"{type(exc).__name__}: {str(exc)[:300]}"
+            log.warning("agent.retried", agent=label, attempt=attempt, error=error)
+            await check_model(model, settings, services.config)
+    raise AssertionError("unreachable")
 
 
 async def _is_last(services: "Services", job: Job) -> bool:

@@ -85,5 +85,43 @@ def test_fallback_draft_keeps_notable_groups_with_their_summaries() -> None:
         ("feature", ["pr-2"]), ("fix", ["pr-1"]), ("breaking", ["pr-5"]), ("feature", ["pr-6"]),
     ]  # fmt: skip
     assert fallback.rest == ["pr-3", "pr-4"]
-    assert len(fallback.entries[-1].text) == 300
-    assert check_coverage(fallback, [f"pr-{i}" for i in range(1, 7)]) == []
+    assert len(fallback.entries[-1].text) == 400  # the whole summary, never cut
+    coverage = check_coverage(fallback, [f"pr-{i}" for i in range(1, 7)])
+    assert [p for p in coverage if "characters" not in p] == []  # every group exactly once
+
+
+def test_cut_off_or_overlong_texts_are_sent_back_to_be_rewritten() -> None:
+    from repo_digest.digest.text import looks_cut
+
+    assert looks_cut("fix crash khi đặt --fp4-gemm-backend marlin (dense linear chuyển sang")
+    assert looks_cut("tối ưu hiệu năng PD/")
+    assert looks_cut("thêm flag `--grpc-port")
+    assert not looks_cut("Thêm flag --grpc-port (experimental) cho router.")
+    assert not looks_cut("CI, test, refactor")
+
+    cut = DigestDraft(
+        entries=[DigestEntry(section="feature", groups=["a"], text="Thêm backend (mới cho")],
+        rest=["b"],
+        rest_hint="tài liệu, deps/",
+    )
+    problems = check_coverage(cut, ["a", "b"])
+    assert any("entry 1 looks cut off" in p for p in problems)
+    assert any("rest_hint looks cut off" in p for p in problems)
+
+    long = draft([("x" * 351 + ".", ["a"])], ["b"])
+    [problem] = check_coverage(long, ["a", "b"])
+    assert "rewrite it shorter as complete sentences; never cut it off" in problem
+    assert check_coverage(draft([("x" * 349 + ".", ["a"])], ["b"]), ["a", "b"]) == []
+
+
+def test_analysis_summaries_are_complete_and_bounded() -> None:
+    group = ChangeGroup(key="pr-1", style="squash", commits=["a" * 40], base=None, head=None,
+                        prefilter=None, files=[{"path": "x.py"}])  # fmt: skip
+
+    def result(summary: str) -> GroupAnalysisResult:
+        return GroupAnalysisResult(importance="high", category="fix", breaking=False,
+                                   summary=summary, key_files=["x.py"])  # fmt: skip
+
+    assert check_analysis(result("Sửa lỗi crash khi tải model."), group) == []
+    assert any("cut off" in p for p in check_analysis(result("Sửa lỗi crash khi (dùng"), group))
+    assert any("more than 400" in p for p in check_analysis(result("x" * 401 + "."), group))

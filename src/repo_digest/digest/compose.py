@@ -20,8 +20,12 @@ from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 
 from repo_digest.agent.harness import ResponseLogger, RunDeps, drain
+from repo_digest.digest.text import text_problems
 
 log = structlog.get_logger(__name__)
+
+MAX_LINE = 350  # characters of one digest line
+MAX_HINT = 100  # characters of the hint on the counted groups
 
 
 class DigestEntry(BaseModel):
@@ -31,9 +35,9 @@ class DigestEntry(BaseModel):
     )
     groups: list[str] = Field(min_length=1, description="Keys of the groups this line covers.")
     text: str = Field(
-        max_length=300,
-        description="One or two lines in Vietnamese, keeping English technical terms. No links, "
-        "no markdown, no PR numbers (they are added).",
+        description=f"One or two complete sentences in Vietnamese (at most {MAX_LINE} "
+        "characters), keeping English technical terms. No links, no markdown, no PR numbers "
+        "(they are added).",
     )
 
 
@@ -41,9 +45,8 @@ class DigestDraft(BaseModel):
     entries: list[DigestEntry] = Field(description="The notable changes, most important first.")
     rest: list[str] = Field(description="Keys of every other group: only counted.")
     rest_hint: str = Field(
-        max_length=60,
-        description="A few Vietnamese words on what the counted groups are (e.g. 'CI, test, "
-        "refactor').",
+        description=f"A few Vietnamese words (at most {MAX_HINT} characters) on what the "
+        "counted groups are (e.g. 'CI, test, refactor').",
     )
 
 
@@ -58,8 +61,9 @@ Rules:
   ("feature") and significant bug fixes ("fix"). Everything else goes to "rest".
 - Be selective: a busy day should still fit in one or two Telegram messages. Merge
   closely related groups into one line.
-- Each line: one or two lines of Vietnamese, keeping English technical terms
-  (API, flag, kernel, model names). No links, markdown or PR numbers.
+- Each line: one or two complete sentences of Vietnamese, at most 350 characters,
+  keeping English technical terms (API, flag, kernel, model names). No links,
+  markdown or PR numbers. When a line is too long, say less; never cut it off.
 - Every group key must appear exactly once: in one entry or in "rest".
 """
 
@@ -77,9 +81,11 @@ def check_coverage(draft: DigestDraft, keys: Sequence[str]) -> list[str]:
     duplicated = sorted({k for k in seen if seen.count(k) > 1})
     if duplicated:
         problems.append(f"these groups appear more than once: {duplicated}")
-    for entry in draft.entries:
+    for number, entry in enumerate(draft.entries, start=1):
         if re.search(r"https?://|<[a-z/]|\*\*|\[[^\]]*\]\(", entry.text):
             problems.append(f"no links or markup in entries: {entry.text[:60]!r}")
+        problems += text_problems(f"entry {number}", entry.text, MAX_LINE)
+    problems += text_problems("rest_hint", draft.rest_hint, MAX_HINT)
     return problems
 
 
@@ -107,8 +113,8 @@ def fallback_draft(analyses: dict[str, dict[str, Any]]) -> DigestDraft:
             if category == "fix"
             else "feature"
         )
-        text = a["summary"] if len(a["summary"]) <= 300 else a["summary"][:299] + "…"
-        entries.append(DigestEntry(section=section, groups=[key], text=text))
+        # The whole summary (complete sentences, checked by the analysis): never cut.
+        entries.append(DigestEntry(section=section, groups=[key], text=a["summary"]))
     return DigestDraft(entries=entries, rest=rest, rest_hint="")
 
 

@@ -487,7 +487,10 @@ message type.
    at HEAD; a small tool budget). Results are stored in `group_analyses` as they
    finish; unchanged groups reuse an earlier digest's analysis.
 5. Reduce: one agent writes the lines; the harness checks that every analysed
-   group appears exactly once (in a line or among the counted ones). Quality comes
+   group appears exactly once (in a line or among the counted ones), and that
+   every line is complete and within its length (a too long or cut-off line is
+   sent back to be rewritten, never cut). Composition and the guide update, like
+   each group analysis, run up to three times at once after a failure. Quality comes
    before delivery time ([ADR 0007](adr/0007-digest-retries-and-resumable-delivery.md)):
    a failed analysis or composition is retried (the chat gets a "late" notice on
    attempt 3), and only from attempt `DIGEST_FALLBACK_FROM_ATTEMPT` (default 5) or
