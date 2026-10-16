@@ -1,0 +1,67 @@
+from datetime import UTC, datetime
+from pathlib import Path
+
+from repo_digest.digest.analysis import GroupAnalysisResult, check_analysis
+from repo_digest.digest.compose import DigestDraft, DigestEntry, check_coverage
+from repo_digest.digest.groups import ChangeGroup
+from repo_digest.guide.sections import SECTIONS, assemble
+from repo_digest.guide.update import GuideUpdate, SectionUpdate, check_update, parse_guide
+from tests.agents import SECTION_TEXT
+
+
+def draft(entries: list[tuple[str, list[str]]], rest: list[str]) -> DigestDraft:
+    return DigestDraft(
+        entries=[DigestEntry(section="feature", groups=g, text=t) for t, g in entries],
+        rest=rest,
+        rest_hint="",
+    )
+
+
+def test_coverage_requires_every_group_exactly_once() -> None:
+    keys = ["pr-1", "pr-2", "direct"]
+
+    assert check_coverage(draft([("Thêm A", ["pr-1", "pr-2"])], ["direct"]), keys) == []
+    problems = check_coverage(draft([("Thêm A", ["pr-1", "pr-9"])], ["pr-1"]), keys)
+    assert any("missing" in p and "pr-2" in p and "direct" in p for p in problems)
+    assert any("not groups" in p and "pr-9" in p for p in problems)
+    assert any("more than once" in p and "pr-1" in p for p in problems)
+    linked = check_coverage(draft([("Xem https://x.org", ["pr-1"])], ["pr-2", "direct"]), keys)
+    assert any("no links" in p for p in linked)
+
+
+def test_analysis_key_files_must_be_changed_files() -> None:
+    group = ChangeGroup("pr-1", "squash", ["a" * 40], None, "a" * 40, None,
+                        files=[{"path": "src/x.py", "old_path": None}])  # fmt: skip
+    ok = GroupAnalysisResult(importance="high", category="feature", breaking=False,
+                             summary="Thêm X.", key_files=["src/x.py"])  # fmt: skip
+    assert check_analysis(ok, group) == []
+    bad = ok.model_copy(update={"key_files": ["src/y.py"], "summary": "Xem https://a.b"})
+    problems = check_analysis(bad, group)
+    assert any("key_files" in p for p in problems)
+    assert any("links" in p for p in problems)
+
+
+def test_guide_round_trip_and_update_checks(tmp_path: Path) -> None:
+    (tmp_path / "python").mkdir()
+    (tmp_path / "python" / "app.py").write_text("print(1)\n")
+    (tmp_path / "README.md").write_text("# Demo\n")
+    sections = {s.name: f"Body of {s.name}." for s in SECTIONS}
+    guide = assemble("o/r", "a" * 40, "glm", sections, datetime(2026, 10, 16, tzinfo=UTC))
+    assert parse_guide(guide) == sections
+
+    good = GuideUpdate(updates=[SectionUpdate(section="recent_changes", markdown=SECTION_TEXT,
+                                              reason="new")])  # fmt: skip
+    assert check_update(good, tmp_path) == []
+    no_recent = GuideUpdate(updates=[SectionUpdate(section="overview", markdown=SECTION_TEXT,
+                                                   reason="x")])  # fmt: skip
+    assert any("recent_changes" in p for p in check_update(no_recent, tmp_path))
+    long_text = SECTION_TEXT * 20
+    too_long = GuideUpdate(
+        updates=[SectionUpdate(section="recent_changes", markdown=long_text, reason="x")]
+    )
+    assert any("too long" in p for p in check_update(too_long, tmp_path))
+    too_many = GuideUpdate(updates=[
+        SectionUpdate(section=name, markdown=SECTION_TEXT, reason="x")
+        for name in ("recent_changes", "overview", "architecture", "hot_spots")
+    ])  # fmt: skip
+    assert any("at most 2 sections" in p for p in check_update(too_many, tmp_path))

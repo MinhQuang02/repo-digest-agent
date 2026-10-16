@@ -68,6 +68,14 @@ class HasStats(Protocol):
 
 
 @dataclass
+class RunDeps:
+    """Deps of a run without tools: what the response logger needs."""
+
+    label: str
+    stats: AgentStats = field(default_factory=AgentStats)
+
+
+@dataclass
 class ResponseLogger(AbstractCapability[Any]):
     """Logs every model response and retries runaway ones (ADR 0010, rules 2 and 6)."""
 

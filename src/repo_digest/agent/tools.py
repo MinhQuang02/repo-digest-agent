@@ -47,10 +47,15 @@ async def _call(ctx: RunContext[Any], op: str, **args: Any) -> str:
         output = await deps.sandbox.call(op, deps.workspace, **args)
     except ToolError as exc:
         raise ModelRetry(str(exc)) from None
-    result = f"<repository_data>\n{output}\n</repository_data>"
+    result = wrap_data(output)
     if budget and deps.tools_used > budget:
         result += "\n" + BUDGET_REMINDER.format(used=deps.tools_used, budget=budget)
     return result
+
+
+def wrap_data(text: str) -> str:
+    """Repository content, labelled as data for the model."""
+    return f"<repository_data>\n{text}\n</repository_data>"
 
 
 async def list_dir(ctx: RunContext[Any], path: str = ".") -> str:

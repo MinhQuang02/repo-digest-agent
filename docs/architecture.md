@@ -19,7 +19,7 @@ a Vietnamese digest to a Telegram chat.
 | Background sync | Hourly and LLM-free: fetch the mirror, record activity, tags and releases, compute diffs of new commits and of commits removed by force-pushes ([ADR 0008](adr/0008-precompute-diffs-and-prefilter-in-hourly-sync.md)) |
 | Analysis | LLMs run only at cron time |
 | Reported | Technical changes, releases and tags, force-pushes (including temporary commits that were later overwritten). CI/build-only changes are not reported |
-| Models | GLM 5.3 (GreenNode endpoint, OpenAI format) for everything by default: import and rebaseline ([ADR 0011](adr/0011-glm-imports-with-narrow-section-agents.md)), group analysis, digest composition, guide updates. Claude Opus 5.5 (Anthropic API, model id configurable, default `claude-opus-5-5`) is selectable for import and rebaseline |
+| Models | GLM 5.3 (GreenNode endpoint, Anthropic format, [ADR 0013](adr/0013-glm-through-the-anthropic-format.md)) for everything by default: import and rebaseline ([ADR 0011](adr/0011-glm-imports-with-narrow-section-agents.md)), group analysis, digest composition, guide updates. Claude Opus 5.5 (Anthropic API, model id configurable, default `claude-opus-5-5`) is selectable for import and rebaseline |
 | Guide rebuild | Only on demand (`POST /subscriptions/{id}/rebaseline`) |
 | Cost | Guide quality takes priority over cost: no cost ceiling; limits exist only to stop runaway agent loops |
 | GitHub access | git over HTTPS for history, trees and file contents ([ADR 0002](adr/0002-git-mirrors-for-history-and-diffs.md)); REST/GraphQL for repository metadata, activity, pull requests, releases and cross-checks |
@@ -376,10 +376,9 @@ Every run streams with an idle timeout (300 s), caps output per request (a small
 cap until the run has produced a tool call or text), retries runaway and empty
 responses individually, bounds its context and logs every response. Guide agents
 also get a tool budget per section: past it, tool results remind the agent to
-write; at twice it, the tools refuse. GLM is reached through its OpenAI-format
-endpoint by default; [ADR 0013](adr/0013-glm-through-the-anthropic-format.md)
-(proposed) switches the default to the Anthropic format, which the VM already
-uses.
+write; at twice it, the tools refuse. GLM is reached through the gateway's
+Anthropic format, where reasoning is opt-in
+([ADR 0013](adr/0013-glm-through-the-anthropic-format.md)).
 
 **Import:** several narrow agents, each owning one or two guide sections, run
 from the shared preprocessing map, possibly in parallel, and save their sections
@@ -469,6 +468,33 @@ message type.
 - At most 4096 characters per message; longer digests are split on item
   boundaries into at most 2–3 messages.
 - `run_id` and `message_id` are stored so a retry sends only what is missing.
+- The model never writes markup: `telegram/render.py` builds the HTML from the
+  composition's schema output (emoji section titles, one line per item with its
+  pull-request or commit links), and when three messages are not enough it folds
+  the least important items into the "other changes" count.
+
+**Digest pipeline** (`digest/pipeline.py`, [ADR 0007](adr/0007-digest-retries-and-resumable-delivery.md))
+
+1. A digest left rendered but not fully sent is sent and acknowledged first.
+2. A new digest catches up with a sync, then fixes `pending` (HEAD, its tree, when
+   it was read) in a `digests` row; retries of the same job reuse that row.
+3. A blocking cross-check holds the digest (the attempt fails); from the third
+   attempt the chat is told the digest is delayed.
+4. Map: one agent per group that passed the prefilter (guide first in the prompt,
+   so groups share the provider cache; `get_diff`, `get_commit` and the code tools
+   at HEAD; a small tool budget). Results are stored in `group_analyses` as they
+   finish; unchanged groups reuse an earlier digest's analysis.
+5. Reduce: one agent writes the lines; the harness checks that every analysed
+   group appears exactly once (in a line or among the counted ones).
+6. Messages are stored in `deliveries`, sent one by one, then the checkpoint
+   advances in the same transaction that marks the digest acknowledged.
+7. Guide update with the analyses acknowledged since the current guide version:
+   "recent major changes" is rewritten, at most two other sections are replaced
+   and only when they became wrong (`GUIDE_UPDATE_MAX_TOKENS`, default 10,000 per
+   response; `GUIDE_UPDATE_TIMEOUT_SECONDS`, default 600). A failure or timeout
+   leaves `guide_sha` behind and is reported to the admin channel; the next
+   update covers the range.
+8. Retries: 15 min, 30 min, 1 h, 2 h, 4 h, … until an hour before the next run.
 - System errors, pause/resume notices and a daily heartbeat go to the admin
   channel.
 - Import finished: the chat is told "đã sẵn sàng, bản tin đầu tiên lúc X". Import
@@ -486,7 +512,8 @@ Every subscription-scoped table references `subscriptions(id)` with
 | `subscriptions` | `id`, `repo_owner`, `repo_name`, `repo_id`, `repo_node_id`, `default_branch`, `chat_id`, `thread_id`, `cron`, `timezone`, `import_model`, `status`, `base_sha`, `guide_sha`, `next_run_at`, `head_sha` and `head_observed_at` (last HEAD synced), `created_at` |
 | `jobs` | `id`, `subscription_id`, `kind` (`import` / `sync` / `digest` / `rebaseline`), `scheduled_at`, `state`, `attempt`, `locked_by`, `locked_at` |
 | `runs` | Timing, result, error, GitHub request count, LLM tokens, warnings, `pending` (`sha`, `tree`, `observed_at`) |
-| `deliveries` | `run_id`, sequence, rendered text, `message_id`, `sent_at` |
+| `digests` | One per digest: `status` (collecting, rendered, acked, abandoned), range start, `pending` (`sha`, `tree`, `observed_at`), `kind` (notable, quiet, empty), collection `report`, composition `draft` |
+| `deliveries` | `digest_id`, sequence, rendered text, `message_id`, `sent_at` |
 | `checkpoints` | `subscription_id`, sequence, `sha`, `tree`, `observed_at`, `run_id`, `acked_at` |
 | `activity_events` | GitHub `event_id`, type, `before`, `after`, time, `duplicate`, `removed_commits` (force-pushes) |
 | `tag_snapshots` | `tags` (name → object SHA, commit), `changes` (new, deleted, moved), `baseline`; written only when tags change |
@@ -494,7 +521,7 @@ Every subscription-scoped table references `subscriptions(id)` with
 | `commit_diffs` | Per commit: parents, tree, author, dates, subject, `files` (path, status, line counts, submodule, noise reason), totals, `patch` (commits that left the branch) |
 | `commit_prs` | Per commit: GitHub's additions, deletions, changed files and merged pull requests |
 | `guide_versions` | `sha`, `path` (under the data directory), `model`, `kind` (import, rebaseline, update), `tokens`, `details` (sections, agents) |
-| `group_analyses` | Derived data per subscription (P4) |
+| `group_analyses` | `digest_id`, `group_key`, `group_head`, the analysis (importance, category, breaking, Vietnamese summary, key files), model |
 
 **Data directory of one subscription**
 
@@ -551,7 +578,7 @@ Each phase ends with a review before the next one starts.
 | Step 0 | Open-source project skeleton, VM inspection | `make lint test` passes; VM report and deployment proposal |
 | P0 – Survey and spike | Measure on sglang: commits per day, merge styles, PR size distribution, Activity API history length, mirror clone size and time, fetch and lazy-blob costs, snapshot time. Confirm GLM 5.3 endpoint format and tool calling. Import spike with Pydantic AI | Measurement report, default parameters, harness ADR |
 | P1 – Foundation | Config, schema + migrations, endpoints with synchronous checks, scheduler + job queue + locks, Telegram client, admin channel, Compose running on the VM | `POST` creates a subscription and sends the confirmation; jobs run on cron and time zone |
-| P2 – Collection | GitHub client, git mirror, Activity API, diffs, noise filter, PR grouping, tags and releases, snapshots. Until P4 the cron digest is a dry run: collection and cross-checks, stored in the run, nothing sent or acknowledged | On sglang: diffs match GitHub statistics; the cross-checks run |
+| P2 – Collection | GitHub client, git mirror, Activity API, diffs, noise filter, PR grouping, tags and releases, snapshots | On sglang: diffs match GitHub statistics; the cross-checks run |
 | P3 – Import and guide | Preprocessing, sandbox image and tools, guide agent, staging + single-transaction activation, `/rebaseline` | sglang guide has all 11 sections within size caps and every path exists; cron ticks during import are skipped |
 | P4 – Sync and digest | Hourly LLM-free sync; at cron time group analysis and digest composition; coverage checks; rendering and splitting; pending → send → ack; guide update; workspace cleanup | 7 days live on 2–3 repositories: cross-checks report no gaps, every digest ≤ 3 messages, the guide does not grow |
 | P5 – Operations and evaluation | Metrics, alerts, retention; nightly `git maintenance` and the monthly mirror re-clone (ADR 0002, moved from P2); evaluation set from 1–2 weeks of hand-labelled sglang pull requests | Dashboard works; "technical" classification accuracy reaches the agreed threshold |

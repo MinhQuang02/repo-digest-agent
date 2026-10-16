@@ -1,0 +1,242 @@
+from dataclasses import replace
+from datetime import timedelta
+
+import httpx
+import pytest
+import respx
+from sqlalchemy import select
+
+from repo_digest.digest.pipeline import DigestHeldError
+from repo_digest.jobs.handlers import Services, handle
+from repo_digest.scheduler import queue
+from repo_digest.storage.models import (
+    Checkpoint,
+    Delivery,
+    Digest,
+    DigestStatus,
+    GuideVersion,
+    Job,
+    JobKind,
+    Subscription,
+    SubscriptionStatus,
+)
+from tests.agents import ScriptedGuideModel
+from tests.integration.conftest import (
+    ADMIN_CHAT,
+    TELEGRAM,
+    Clock,
+    FakeGitHub,
+    add_subscription,
+    sent_texts,
+    telegram_ok,
+)
+
+CHAT = -1001
+
+
+async def new_job(services: Services, sub: Subscription, kind: JobKind, attempt: int = 1) -> Job:
+    async with services.sessions() as session, session.begin():
+        job = Job(subscription_id=sub.id, kind=kind, scheduled_at=services.clock(), attempt=attempt,
+                  max_attempts=12, payload={}, state="done")  # fmt: skip
+        session.add(job)
+    return job
+
+
+async def imported(services: Services, mock_http: respx.MockRouter) -> Subscription:
+    """An active subscription with a guide, as an import leaves it."""
+    mock_http.post(f"{TELEGRAM}/sendMessage").respond(json=telegram_ok())
+    sub = await add_subscription(services.sessions, status=SubscriptionStatus.IMPORTING)
+    await handle(services, await new_job(services, sub, JobKind.IMPORT))
+    async with services.sessions() as session:
+        active = await session.get(Subscription, sub.id)
+    assert active is not None
+    assert active.status == SubscriptionStatus.ACTIVE
+    return active
+
+
+async def rows[T](services: Services, model: type[T]) -> list[T]:
+    async with services.sessions() as session:
+        return list(await session.scalars(select(model)))
+
+
+async def test_digest_sends_acknowledges_and_updates_the_guide(
+    services: Services,
+    mock_http: respx.MockRouter,
+    github: FakeGitHub,
+    guide_model: ScriptedGuideModel,
+) -> None:
+    sub = await imported(services, mock_http)
+    origin = github.origin
+    feature = origin.commit("feat: new sampler (#1)", {"python/sampler.py": "x = 1\n"})
+    ci = origin.commit("ci: bump action (#2)", {".github/workflows/ci.yml": "on: push\n"})
+    github.pull_request(1, feature)
+    github.pull_request(2, ci)
+
+    outcome = await handle(services, await new_job(services, sub, JobKind.DIGEST))
+
+    text = sent_texts(mock_http, CHAT)[-1]
+    assert text.startswith("📰 <b>sgl-project/sglang</b>")
+    assert "2 thay đổi (2 commit)" in text
+    assert "✨ <b>Tính năng mới</b>" in text
+    assert 'href="https://github.com/sgl-project/sglang/pull/1">#1</a>' in text
+    assert "➕ Còn 1 thay đổi khác" in text  # the CI change is only counted
+    assert guide_model.requests["analysis"] == 1  # the CI group was prefiltered
+    assert guide_model.requests["compose"] == 1
+    [digest] = await rows(services, Digest)
+    assert (digest.status, digest.kind, digest.pending_sha) == (DigestStatus.ACKED, "notable", ci)
+    [delivery] = await rows(services, Delivery)
+    assert delivery.message_id is not None
+    checkpoints = sorted((c.seq, c.sha) for c in await rows(services, Checkpoint))
+    assert checkpoints[-1] == (1, ci)
+    versions = {v.kind: v for v in await rows(services, GuideVersion)}
+    assert versions["update"].sha == ci
+    async with services.sessions() as session:
+        updated = await session.get(Subscription, sub.id)
+    assert updated is not None
+    assert updated.guide_sha == ci
+    assert outcome.details["guide"]["changes"] == [
+        {"section": "recent_changes", "reason": "new changes"}
+    ]
+    assert guide_model.update_settings[0]["max_tokens"] == 10_000
+
+
+async def test_a_slow_guide_update_gives_up_and_keeps_the_guide(
+    services: Services,
+    mock_http: respx.MockRouter,
+    github: FakeGitHub,
+    guide_model: ScriptedGuideModel,
+) -> None:
+    sub = await imported(services, mock_http)
+    feature = github.origin.commit("feat: x (#1)", {"python/x.py": "x = 1\n"})
+    github.pull_request(1, feature)
+    config = services.config.model_copy(update={"guide_update_timeout_seconds": 0.2})
+    guide_model.update_delay = 5
+
+    outcome = await handle(
+        replace(services, config=config), await new_job(services, sub, JobKind.DIGEST)
+    )
+
+    assert "no valid update within" in outcome.details["guide"]["error"]
+    [digest] = await rows(services, Digest)
+    assert digest.status == DigestStatus.ACKED  # the digest itself is unaffected
+    assert "update" not in {v.kind for v in await rows(services, GuideVersion)}
+    async with services.sessions() as session:
+        kept = await session.get(Subscription, sub.id)
+    assert kept is not None
+    assert kept.guide_sha == sub.guide_sha
+    assert any("cập nhật guide thất bại" in t for t in sent_texts(mock_http, ADMIN_CHAT))
+
+
+async def test_a_failed_delivery_resumes_without_redoing_the_analysis(
+    services: Services,
+    mock_http: respx.MockRouter,
+    github: FakeGitHub,
+    guide_model: ScriptedGuideModel,
+) -> None:
+    sub = await imported(services, mock_http)
+    feature = github.origin.commit("feat: x (#1)", {"python/x.py": "x = 1\n"})
+    github.pull_request(1, feature)
+    job = await new_job(services, sub, JobKind.DIGEST)
+    mock_http.post(f"{TELEGRAM}/sendMessage").respond(500, json={"ok": False, "error_code": 500})
+
+    with pytest.raises(Exception):  # noqa: B017, PT011 - Telegram is down
+        await handle(services, job)
+
+    [digest] = await rows(services, Digest)
+    assert digest.status == DigestStatus.RENDERED
+    assert [d.message_id for d in await rows(services, Delivery)] == [None]
+    analysed = guide_model.requests["analysis"]
+    mock_http.post(f"{TELEGRAM}/sendMessage").respond(json=telegram_ok(99))
+
+    await handle(services, job)  # the job's retry
+
+    assert guide_model.requests["analysis"] == analysed  # nothing analysed twice
+    [digest] = await rows(services, Digest)
+    assert digest.status == DigestStatus.ACKED
+    assert [d.message_id for d in await rows(services, Delivery)] == [99]
+
+
+async def test_quiet_and_empty_digests(
+    services: Services,
+    mock_http: respx.MockRouter,
+    github: FakeGitHub,
+    guide_model: ScriptedGuideModel,
+) -> None:
+    sub = await imported(services, mock_http)
+    base = github.origin.head()
+
+    await handle(services, await new_job(services, sub, JobKind.DIGEST))
+    assert "Không có commit hay thay đổi gì mới." in sent_texts(mock_http, CHAT)[-1]
+
+    ci = github.origin.commit("ci: lint", {".github/workflows/lint.yml": "on: push\n"})
+    await handle(services, await new_job(services, sub, JobKind.DIGEST))
+    quiet = sent_texts(mock_http, CHAT)[-1]
+    assert "1 thay đổi (1 commit), nhưng không có gì đáng chú ý" in quiet
+    assert guide_model.requests["analysis"] == 0
+    checkpoints = sorted((c.seq, c.sha) for c in await rows(services, Checkpoint))
+    assert checkpoints == [(0, base), (1, base), (2, ci)]
+
+
+async def test_a_mismatch_holds_the_digest_and_tells_the_chat_on_the_third_attempt(
+    services: Services, mock_http: respx.MockRouter, github: FakeGitHub
+) -> None:
+    sub = await imported(services, mock_http)
+    github.origin.commit("feat: x", {"python/x.py": "x\n"})
+    github.compare_override = {"status": "ahead", "ahead_by": 5, "behind_by": 0}
+    before = len(sent_texts(mock_http, CHAT))
+
+    with pytest.raises(DigestHeldError, match="số commit lệch"):
+        await handle(services, await new_job(services, sub, JobKind.DIGEST, attempt=1))
+    assert len(sent_texts(mock_http, CHAT)) == before  # no notice yet
+    with pytest.raises(DigestHeldError):
+        await handle(services, await new_job(services, sub, JobKind.DIGEST, attempt=3))
+
+    assert "đang bị hoãn" in sent_texts(mock_http, CHAT)[-1]
+    assert any("giữ bản tin lại" in t for t in sent_texts(mock_http, ADMIN_CHAT))
+    assert await rows(services, Digest) == []  # nothing was started or acknowledged
+    assert len(await rows(services, Checkpoint)) == 1
+
+
+async def test_a_new_cron_run_finishes_the_earlier_digest_first(
+    services: Services, mock_http: respx.MockRouter, github: FakeGitHub
+) -> None:
+    sub = await imported(services, mock_http)
+    feature = github.origin.commit("feat: x (#1)", {"python/x.py": "x = 1\n"})
+    github.pull_request(1, feature)
+    mock_http.post(f"{TELEGRAM}/sendMessage").respond(500, json={"ok": False, "error_code": 500})
+    with pytest.raises(Exception):  # noqa: B017, PT011
+        await handle(services, await new_job(services, sub, JobKind.DIGEST))
+    mock_http.post(f"{TELEGRAM}/sendMessage").mock(
+        side_effect=lambda request: httpx.Response(200, json=telegram_ok())
+    )
+    later = github.origin.commit("fix: y (#2)", {"python/y.py": "y = 1\n"})
+    github.pull_request(2, later)
+
+    outcome = await handle(services, await new_job(services, sub, JobKind.DIGEST))
+
+    assert outcome.details["finished_earlier"]["sha"] == feature
+    texts = sent_texts(mock_http, CHAT)
+    assert "1 thay đổi (1 commit)" in texts[-2]  # the earlier digest: feature only
+    assert "#2</a>" in texts[-1] or "1 thay đổi (1 commit)" in texts[-1]  # then the new one
+    checkpoints = sorted((c.seq, c.sha) for c in await rows(services, Checkpoint))
+    assert [sha for _, sha in checkpoints[-2:]] == [feature, later]
+
+
+async def test_digest_retries_stop_an_hour_before_the_next_run(
+    services: Services, clock: Clock
+) -> None:
+    sub = await add_subscription(
+        services.sessions, next_run_at=clock() + timedelta(hours=2, minutes=59)
+    )
+    job = await new_job(services, sub, JobKind.DIGEST, attempt=1)
+
+    async with services.sessions() as session, session.begin():
+        assert await queue.fail(session, job, "boom", clock())
+    async with services.sessions() as session:
+        retried = await session.get(Job, job.id)
+    assert retried is not None
+    assert retried.scheduled_at == clock() + timedelta(minutes=15)
+
+    job.attempt = 4  # the next delay (2 h) would end less than an hour before the next run
+    async with services.sessions() as session, session.begin():
+        assert not await queue.fail(session, job, "boom", clock())

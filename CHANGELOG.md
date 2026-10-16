@@ -36,6 +36,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     pauses and resumes subscriptions on repository or chat problems. Guide
     building and digests are placeholders.
   - Docker image, `compose.yaml` (VM) and `compose.dev.yaml`; `scripts/vm-set-config.sh`.
+- Phase P4 (digests):
+  - Digest pipeline: resumable digests with a fixed `pending`, held on blocking
+    cross-checks (delay notice to the chat from the third attempt), group
+    analyses (map) with diff, commit and code tools, composition (reduce) with a
+    coverage check, rendering, delivery and an atomic ack (ADR 0007).
+  - Telegram rendering: emoji sections in priority order, links limited to the
+    repository, splitting on item boundaries, at most three messages.
+  - Guide update after each acknowledged digest: validated replacement sections,
+    recent changes rewritten every time plus at most two other sections, a
+    10,000-token response cap and a 10-minute limit, a new guide version (ADR 0009).
+  - Rejected agent outputs are logged with their problems (`agent.output_rejected`).
+  - Digest retries the same day (15 min to 4 h) until an hour before the next run;
+    `digests`, `group_analyses` and `deliveries` tables.
 - Phase P3 (import and guide):
   - Sandbox service (ADR 0004): network-less, read-only, no credentials; Unix
     socket protocol with `list_dir`, `read_file`, `search_code` (ripgrep) and
@@ -53,7 +66,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     builds at the checkpoint SHA and swaps in one transaction.
   - Per-section tool budget for guide agents, 300 s streaming idle timeout;
     stricter path checks (bare file and directory names are abbreviations).
-  - ADR 0013 (proposed): GLM through the Anthropic format.
+  - ADR 0013: GLM through the Anthropic format by default (`GLM_API_FORMAT`).
   - Log redaction no longer masks token counters such as `input_tokens`.
 - Phase P2 (collection):
   - Per-subscription blobless git mirrors with bounded clones and fetches, low

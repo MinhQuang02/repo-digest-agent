@@ -19,4 +19,4 @@ and the old record's status is updated to point at it.
 | [0010](0010-pydantic-ai-agent-harness.md) | Pydantic AI as the agent harness | Accepted |
 | [0011](0011-glm-imports-with-narrow-section-agents.md) | GLM 5.3 for imports, with narrow section agents | Accepted |
 | [0012](0012-tag-snapshots-over-rest-with-etag.md) | Tag snapshots over REST with an ETag | Accepted |
-| [0013](0013-glm-through-the-anthropic-format.md) | GLM 5.3 through the Anthropic format | Proposed |
+| [0013](0013-glm-through-the-anthropic-format.md) | GLM 5.3 through the Anthropic format | Accepted |

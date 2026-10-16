@@ -16,7 +16,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from repo_digest.storage.models import Job, JobKind, JobState
+from repo_digest.storage.models import Job, JobKind, JobState, Subscription
 
 # Lower runs first: a due digest should not wait behind background work.
 _PRIORITY = case(
@@ -25,6 +25,10 @@ _PRIORITY = case(
     else_=9,
 )
 RETRY_DELAYS = (timedelta(minutes=1), timedelta(minutes=5), timedelta(minutes=15))
+# Digests are retried the same day, until an hour before the next cron run (ADR 0007).
+DIGEST_RETRY_DELAYS = tuple(timedelta(minutes=m) for m in (15, 30, 60, 120, 240))
+DIGEST_MAX_ATTEMPTS = 12
+DIGEST_RETRY_MARGIN = timedelta(hours=1)
 
 
 async def enqueue(
@@ -34,9 +38,11 @@ async def enqueue(
     *,
     scheduled_at: datetime,
     payload: dict[str, Any] | None = None,
-    max_attempts: int = 3,
+    max_attempts: int | None = None,
 ) -> int | None:
     """Queue a job; returns its id, or None if one of that kind is already queued."""
+    if max_attempts is None:
+        max_attempts = DIGEST_MAX_ATTEMPTS if kind == JobKind.DIGEST else 3
     stmt = (
         insert(Job)
         .values(
@@ -119,10 +125,16 @@ async def cancel(session: AsyncSession, job_id: int, now: datetime, reason: str)
 
 async def fail(session: AsyncSession, job: Job, error: str, now: datetime) -> bool:
     """Record a failed attempt. Returns True if the job will be retried."""
+    delays = DIGEST_RETRY_DELAYS if job.kind == JobKind.DIGEST else RETRY_DELAYS
+    delay = delays[min(job.attempt, len(delays)) - 1]
     retry = job.attempt < job.max_attempts
+    if retry and job.kind == JobKind.DIGEST:
+        next_run = await session.scalar(
+            select(Subscription.next_run_at).where(Subscription.id == job.subscription_id)
+        )
+        retry = next_run is None or now + delay <= next_run - DIGEST_RETRY_MARGIN
     values: dict[str, Any] = {"locked_by": None, "last_error": error[:2000]}
     if retry:
-        delay = RETRY_DELAYS[min(job.attempt, len(RETRY_DELAYS)) - 1]
         values |= {"state": JobState.QUEUED, "scheduled_at": now + delay}
     else:
         values |= {"state": JobState.FAILED, "finished_at": now}

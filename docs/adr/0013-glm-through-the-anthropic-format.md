@@ -1,6 +1,6 @@
 # ADR 0013: GLM 5.3 through the Anthropic format
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-10-16
 
 ## Context
@@ -29,7 +29,7 @@ Anthropic Messages API does: without a `thinking` parameter GLM answers directly
 The sglang and click guides built this way pass every check (all sections, caps,
 every cited path exists) and read as specific and accurate.
 
-## Decision (proposed)
+## Decision
 
 - `GLM_API_FORMAT` defaults to `anthropic`; `openai` stays selectable.
 - ADR 0010 rule 7 is amended accordingly; its other rules (streaming with an idle
@@ -49,8 +49,8 @@ every cited path exists) and read as specific and accurate.
   a per-section tool budget (reminders past it, refusals at twice it) and a 300 s
   idle timeout (under load the gateway sometimes waits ~200 s before the first
   chunk); both apply whatever the format.
-- The VM configuration already uses `GLM_API_FORMAT=anthropic` for the P3
-  measurements; only the code default and the documentation change.
+- `GLM_API_FORMAT` defaults to `anthropic` in the code; the VM already used it
+  for the P3 measurements.
 
 ## Alternatives considered
 

@@ -1,0 +1,522 @@
+"""The digest job (architecture §4, §7 and §12; ADR 0007 and 0009).
+
+1. A digest left rendered but not fully sent is finished (sent, acknowledged)
+   before anything else, so no content is sent twice.
+2. A new digest catches up with a sync and fixes ``pending`` (HEAD, its tree and
+   when it was read). Retries of the same job keep that digest and its pending.
+3. A blocking cross-check (commit count, group coverage) holds the digest: the
+   attempt fails and is retried; from the N-th attempt the chat is told the
+   digest is delayed and the admin channel gets the details.
+4. Map: every group that passed the prefilter is analysed (stored as it finishes).
+   Reduce: the digest's lines are composed and checked for coverage.
+5. The messages are rendered and stored, then sent one by one (each message_id is
+   stored at once), then the checkpoint advances to ``pending`` in the same
+   transaction that marks the digest acknowledged.
+6. The guide is updated (ADR 0009); a failure only leaves ``guide_sha`` behind.
+7. The workspace is removed.
+"""
+
+import asyncio
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
+from zoneinfo import ZoneInfo
+
+import structlog
+from sqlalchemy import func, select, update
+
+from repo_digest.agent.tools import CodeDeps
+from repo_digest.digest.analysis import AnalysisRun, GroupAnalysisResult, analyze_groups
+from repo_digest.digest.compose import DigestDraft, compose
+from repo_digest.digest.groups import ChangeGroup, load_groups
+from repo_digest.guide.sections import assemble, check_guide
+from repo_digest.guide.store import read_version, write_version
+from repo_digest.guide.update import parse_guide, update_guide
+from repo_digest.guide.workspace import create_workspace, remove_workspace
+from repo_digest.storage.models import (
+    Checkpoint,
+    Delivery,
+    Digest,
+    DigestStatus,
+    GroupAnalysis,
+    GuideVersion,
+    Job,
+    Run,
+    Subscription,
+    SubscriptionStatus,
+)
+from repo_digest.telegram import messages
+from repo_digest.telegram.client import ChatMigratedError, ChatUnavailableError
+from repo_digest.telegram.render import DigestView, Item, Link, render
+from repo_digest.tracking.collect import Position, collect
+from repo_digest.tracking.context import RepoContext
+
+if TYPE_CHECKING:
+    from repo_digest.jobs.handlers import Services
+
+log = structlog.get_logger(__name__)
+
+
+class DigestHeldError(RuntimeError):
+    """A blocking cross-check failed: nothing is sent or acknowledged; retried later."""
+
+
+@dataclass(frozen=True)
+class SubInfo:
+    id: int
+    repo: str
+    branch: str
+    chat_id: int
+    thread_id: int | None
+    timezone: str
+    guide_version_id: int | None
+    guide_sha: str | None
+
+
+async def run_digest(
+    services: "Services", job: Job, start: Position | None
+) -> dict[str, Any] | None:
+    """The digest's details, or None when the subscription is not active."""
+    async with services.sessions() as session:
+        sub = await session.get(Subscription, job.subscription_id)
+        if sub is None or sub.status != SubscriptionStatus.ACTIVE:
+            return None
+        ctx = services.repo_context(sub)
+        info = _info(sub)
+        open_digest = await session.scalar(
+            select(Digest).where(
+                Digest.subscription_id == sub.id,
+                Digest.status.in_([DigestStatus.COLLECTING, DigestStatus.RENDERED]),
+            )
+        )
+    details: dict[str, Any] = {}
+    run_id = await _run_id(services, job)
+    digest: Digest | None = None
+    if open_digest is not None:
+        if open_digest.status == DigestStatus.RENDERED:
+            details["finished_earlier"] = await _deliver_and_ack(
+                services, info, open_digest, run_id
+            )
+            await _update_guide_safely(services, ctx, info, open_digest)
+            if open_digest.job_id == job.id:
+                return details
+        elif open_digest.job_id == job.id:
+            digest = open_digest  # a retry of this job: same pending, reuse the analyses
+        else:
+            await _set_status(services, open_digest.id, DigestStatus.ABANDONED)
+            details["abandoned"] = open_digest.id
+    if digest is None:
+        digest = await _start(services, ctx, info, job, start)
+    workspace = services.workspaces_dir / f"{info.id}-digest-{digest.pending_sha[:12]}"
+    try:
+        details |= await _produce(services, ctx, info, digest, workspace)
+        details["delivery"] = await _deliver_and_ack(services, info, digest, run_id)
+        details["guide"] = await _update_guide_safely(services, ctx, info, digest, workspace)
+    finally:
+        await remove_workspace(workspace)
+    return details
+
+
+async def _start(
+    services: "Services", ctx: RepoContext, info: SubInfo, job: Job, start: Position | None
+) -> Digest:
+    report = await collect(ctx, start=start)
+    issues = list(report["checks"]["warnings"]) + list(report["limitations"])
+    if report["verdict"] == "hold":
+        count, coverage = report["checks"]["commit_count"], report["checks"]["group_coverage"]
+        blocking = []
+        if count.get("mismatch"):
+            blocking.append(f"số commit lệch với GitHub: {count}")
+        if coverage["uncovered"] or coverage["duplicated"]:
+            blocking.append(f"nhóm PR không phủ đúng: {coverage}")
+        await services.admin.notify(
+            messages.admin_cross_checks(info.id, info.repo, "hold", blocking + issues)
+        )
+        if job.attempt == services.config.digest_held_notice_after:
+            await _send_chat(services, info, messages.digest_delayed(info.repo))
+        raise DigestHeldError("; ".join(blocking))
+    if issues:
+        await services.admin.notify(
+            messages.admin_cross_checks(info.id, info.repo, report["verdict"], issues)
+        )
+    head = report["head"]
+    tree = (await ctx.mirror.commits([head]))[head].tree
+    async with services.sessions() as session, session.begin():
+        sub = await session.get(Subscription, info.id)
+        observed_at = sub.head_observed_at if sub and sub.head_observed_at else services.clock()
+        digest = Digest(
+            subscription_id=info.id,
+            job_id=job.id,
+            from_seq=report["start"]["checkpoint_seq"],
+            from_sha=report["start"]["sha"],
+            pending_sha=head,
+            pending_tree=tree,
+            pending_observed_at=observed_at,
+            report=report,
+        )
+        session.add(digest)
+    log.info("digest.started", subscription_id=info.id, digest_id=digest.id, added=report["added"])
+    return digest
+
+
+async def _produce(
+    services: "Services", ctx: RepoContext, info: SubInfo, digest: Digest, workspace: Path
+) -> dict[str, Any]:
+    """Analyses, composition and rendering; returns statistics. Idempotent per digest."""
+    if digest.status == DigestStatus.RENDERED:
+        return {}
+    groups = await load_groups(services.sessions, info.id, digest.report)
+    analysed = [g for g in groups if not g.prefilter]
+    stats: dict[str, Any] = {"groups": len(groups), "analysed": len(analysed)}
+    analyses = await _analyses(services, digest, analysed)
+    todo = [g for g in analysed if g.key not in analyses]
+    draft = DigestDraft.model_validate(digest.draft) if digest.draft else None
+    if todo or (draft is None and analysed):
+        model, settings, label = services.model_factory()("glm")
+        guide = await _guide_text(services, info)
+        if todo:
+            await create_workspace(ctx.mirror, digest.pending_sha, workspace)
+            run = AnalysisRun(
+                services.sandbox,  # type: ignore[arg-type]
+                workspace.name, ctx.mirror, model, settings, services.config,
+            )  # fmt: skip
+
+            async def save(group: ChangeGroup, result: GroupAnalysisResult) -> None:
+                async with services.sessions() as session, session.begin():
+                    session.add(
+                        GroupAnalysis(
+                            subscription_id=info.id,
+                            digest_id=digest.id,
+                            group_key=group.key,
+                            group_head=group.last,
+                            analysis=result.model_dump(),
+                            model=label,
+                        )
+                    )
+
+            stats["analysis_agents"] = await analyze_groups(run, guide, todo, save)
+            analyses = await _analyses(services, digest, analysed)
+        if draft is None:
+            titles = {g.key: (g.pull_request or {}).get("title", "") for g in analysed}
+            draft, stats["compose"] = await compose(
+                model, settings, repo=info.repo, analyses=analyses, titles=titles,
+                context=_context_line(digest),
+            )  # fmt: skip
+    draft = draft or DigestDraft(entries=[], rest=[], rest_hint="")
+    view = build_view(info, digest, groups, draft, services.clock())
+    texts = render(view)
+    kind = "empty" if not groups else "notable" if view.items else "quiet"
+    async with services.sessions() as session, session.begin():
+        row = await session.get(Digest, digest.id, with_for_update=True)
+        assert row is not None  # noqa: S101
+        row.draft = draft.model_dump()
+        row.kind = kind
+        row.status = DigestStatus.RENDERED
+        row.rendered_at = services.clock()
+        for seq, text in enumerate(texts):
+            session.add(Delivery(digest_id=digest.id, seq=seq, text=text))
+    digest.status = DigestStatus.RENDERED
+    stats |= {"kind": kind, "messages": len(texts), "items": len(view.items)}
+    log.info("digest.rendered", subscription_id=info.id, digest_id=digest.id, **stats)
+    return stats
+
+
+def build_view(
+    info: SubInfo, digest: Digest, groups: list[ChangeGroup], draft: DigestDraft, now: datetime
+) -> DigestView:
+    repo, report = info.repo, digest.report
+    by_key = {g.key: g for g in groups}
+    base = f"https://github.com/{repo}"
+    items = []
+    for entry in draft.entries:
+        links: dict[str, Link] = {}
+        for key in entry.groups:
+            for link in by_key[key].links(repo) if key in by_key else ():
+                links.setdefault(link.url, link)
+        items.append(Item(entry.section, entry.text, tuple(links.values()), len(entry.groups)))
+    prefiltered = [g for g in groups if g.prefilter]
+    rewrites = []
+    if report.get("removed"):
+        shas = ", ".join(s[:7] for s in report["removed"][:5])
+        rewrites.append(
+            f"{len(report['removed'])} commit đã báo trước đây bị loại khỏi nhánh ({shas})"
+        )
+    if report.get("temporary"):
+        shas = ", ".join(s[:7] for s in report["temporary"][:5])
+        rewrites.append(f"force-push ghi đè {len(report['temporary'])} commit tạm ({shas})")
+    tags = report.get("tags") or {}
+    release_names = list(report.get("releases") or [])
+    tag_changes = [f"{t['name']} (xóa)" for t in tags.get("deleted", [])]
+    tag_changes += [f"{t['name']} (di chuyển)" for t in tags.get("moved", [])]
+    hint = draft.rest_hint or ("CI, test" if prefiltered else "")
+    return DigestView(
+        repo=repo,
+        date=f"{now.astimezone(ZoneInfo(info.timezone)):%d/%m/%Y}",
+        branch=info.branch,
+        changes=len(groups),
+        commits=int(report.get("added", 0)),
+        compare_url=f"{base}/compare/{digest.from_sha[:12]}...{digest.pending_sha[:12]}"
+        if groups
+        else None,
+        rewrites=rewrites,
+        releases=[Link(n, f"{base}/releases/tag/{quote(n, safe='')}") for n in release_names],
+        tags=[
+            Link(t["name"], f"{base}/tree/{quote(t['name'], safe='')}")
+            for t in tags.get("new", [])
+            if t["name"] not in release_names
+        ],
+        tag_changes=tag_changes,
+        items=items,
+        rest=len(draft.rest) + len(prefiltered),
+        rest_hint=hint,
+        limitations=list(report.get("limitations") or []),
+    )
+
+
+async def _deliver_and_ack(
+    services: "Services", info: SubInfo, digest: Digest, run_id: int | None
+) -> dict[str, Any]:
+    """Send the unsent messages in order, then acknowledge in one transaction."""
+    async with services.sessions() as session:
+        pending = list(
+            await session.scalars(
+                select(Delivery)
+                .where(Delivery.digest_id == digest.id, Delivery.message_id.is_(None))
+                .order_by(Delivery.seq)
+            )
+        )
+    for delivery in pending:
+        message_id = await _send_chat(services, info, delivery.text, required=True)
+        async with services.sessions() as session, session.begin():
+            await session.execute(
+                update(Delivery)
+                .where(Delivery.id == delivery.id)
+                .values(message_id=message_id, sent_at=services.clock())
+            )
+    async with services.sessions() as session, session.begin():
+        await session.get(Subscription, info.id, with_for_update=True)  # serialize acks
+        seq = await session.scalar(
+            select(func.max(Checkpoint.seq)).where(Checkpoint.subscription_id == info.id)
+        )
+        session.add(
+            Checkpoint(
+                subscription_id=info.id,
+                seq=(seq or 0) + 1,
+                sha=digest.pending_sha,
+                tree=digest.pending_tree,
+                observed_at=digest.pending_observed_at,
+                run_id=run_id,
+            )
+        )
+        row = await session.get(Digest, digest.id, with_for_update=True)
+        assert row is not None  # noqa: S101
+        row.status, row.acked_at = DigestStatus.ACKED, services.clock()
+    digest.status = DigestStatus.ACKED
+    log.info("digest.acked", subscription_id=info.id, digest_id=digest.id, sha=digest.pending_sha)
+    return {"sent": len(pending), "checkpoint": (seq or 0) + 1, "sha": digest.pending_sha}
+
+
+async def _update_guide_safely(
+    services: "Services",
+    ctx: RepoContext,
+    info: SubInfo,
+    digest: Digest,
+    workspace: Path | None = None,
+) -> dict[str, Any]:
+    try:
+        return await _update_guide(services, ctx, info, digest, workspace)
+    except Exception as exc:  # the guide lags; the next update covers the range (ADR 0009)
+        error = f"{type(exc).__name__}: {str(exc)[:300]}"
+        log.warning("guide.update_failed", subscription_id=info.id, error=error)
+        await services.admin.notify(
+            messages.admin_note(f"#{info.id} {info.repo}: cập nhật guide thất bại ({error})")
+        )
+        return {"error": error}
+
+
+async def _update_guide(
+    services: "Services", ctx: RepoContext, info: SubInfo, digest: Digest, workspace: Path | None
+) -> dict[str, Any]:
+    if info.guide_version_id is None or services.sandbox is None:
+        return {"skipped": "no guide"}
+    async with services.sessions() as session:
+        version = await session.get(GuideVersion, info.guide_version_id)
+        if version is None:
+            return {"skipped": "no guide"}
+        rows = await session.execute(
+            select(GroupAnalysis.group_key, GroupAnalysis.analysis)
+            .join(Digest, Digest.id == GroupAnalysis.digest_id)
+            .where(
+                GroupAnalysis.subscription_id == info.id,
+                Digest.status == DigestStatus.ACKED,
+                Digest.acked_at >= version.created_at,
+            )
+            .order_by(GroupAnalysis.id)
+        )
+        analyses = [{"group": key, **analysis} for key, analysis in rows]
+    if not analyses:
+        return {"skipped": "no analysed changes since the guide"}
+    sub_dir = services.subscription_dir(info.id)
+    sections = parse_guide(read_version(sub_dir, version.path))
+    own = workspace is None or not await asyncio.to_thread(workspace.exists)
+    if own:
+        workspace = services.workspaces_dir / f"{info.id}-guide-{digest.pending_sha[:12]}"
+        await create_workspace(ctx.mirror, digest.pending_sha, workspace)
+    assert workspace is not None  # noqa: S101
+    config = services.config
+    try:
+        model, settings, label = services.model_factory()("glm")
+        # Every replaced section is output to write: a smaller cap bounds a runaway.
+        max_tokens = min(int(settings.get("max_tokens", config.guide_update_max_tokens)),
+                         config.guide_update_max_tokens)  # fmt: skip
+        deps = CodeDeps(
+            sandbox=services.sandbox,
+            workspace=workspace.name,
+            label="guide-update",
+            tool_budget=config.analysis_tool_budget * 2,
+        )
+        try:
+            async with asyncio.timeout(config.guide_update_timeout_seconds):
+                new_sections, changes = await update_guide(
+                    model, {**settings, "max_tokens": max_tokens}, deps, repo=info.repo,
+                    old_sha=version.sha, new_sha=digest.pending_sha, sections=sections,
+                    analyses=analyses, rewritten=list(digest.report.get("removed") or []),
+                    root=workspace,
+                )  # fmt: skip
+        except TimeoutError:
+            raise RuntimeError(
+                f"no valid update within {config.guide_update_timeout_seconds:.0f} s "
+                f"({deps.stats.requests} responses)"
+            ) from None
+        if problems := check_guide(workspace, new_sections):
+            raise RuntimeError("updated guide failed its check: " + "; ".join(problems)[:500])
+    finally:
+        if own:
+            await remove_workspace(workspace)
+    markdown = assemble(info.repo, digest.pending_sha, label, new_sections, services.clock())
+    path = await write_version(sub_dir, digest.pending_sha, markdown)
+    tokens = sum(len(text) // 4 for text in new_sections.values())
+    async with services.sessions() as session, session.begin():
+        row = GuideVersion(
+            subscription_id=info.id, sha=digest.pending_sha, path=path, model=label,
+            kind="update", tokens=tokens, created_at=services.clock(),
+            details={"changes": changes, "from": version.sha, "stats": deps.stats.as_dict()},
+        )  # fmt: skip
+        session.add(row)
+        await session.flush()
+        sub = await session.get(Subscription, info.id, with_for_update=True)
+        if sub is not None:
+            sub.guide_version_id, sub.guide_sha = row.id, digest.pending_sha
+    log.info("guide.updated", subscription_id=info.id, sha=digest.pending_sha, changes=changes)
+    return {"path": path, "tokens": tokens, "changes": changes}
+
+
+async def _send_chat(
+    services: "Services", info: SubInfo, text: str, *, required: bool = False
+) -> int | None:
+    """Post to the subscription's chat, following a supergroup upgrade once."""
+    from repo_digest.jobs.handlers import pause
+
+    chat_id = info.chat_id
+    for _ in range(2):
+        try:
+            return await services.telegram.send_message(chat_id, text, thread_id=info.thread_id)
+        except ChatMigratedError as exc:
+            chat_id = exc.new_chat_id
+            async with services.sessions() as session, session.begin():
+                sub = await session.get(Subscription, info.id, with_for_update=True)
+                if sub is not None:
+                    sub.chat_id = chat_id
+        except ChatUnavailableError as exc:
+            await pause(services, info.id, f"bot không gửi được tin ({exc.description})")
+            if required:
+                raise
+            return None
+    raise RuntimeError("chat migrated twice")
+
+
+async def _analyses(
+    services: "Services", digest: Digest, groups: list[ChangeGroup]
+) -> dict[str, dict[str, Any]]:
+    """This digest's analyses; unchanged groups reuse an earlier digest's analysis."""
+    async with services.sessions() as session, session.begin():
+        own = {
+            row.group_key: row
+            for row in await session.scalars(
+                select(GroupAnalysis).where(GroupAnalysis.digest_id == digest.id)
+            )
+        }
+        for group in groups:
+            if group.key in own:
+                continue
+            earlier = await session.scalar(
+                select(GroupAnalysis)
+                .where(
+                    GroupAnalysis.subscription_id == digest.subscription_id,
+                    GroupAnalysis.group_key == group.key,
+                    GroupAnalysis.group_head == group.last,
+                )
+                .order_by(GroupAnalysis.id.desc())
+                .limit(1)
+            )
+            if earlier is not None:
+                copy = GroupAnalysis(
+                    subscription_id=digest.subscription_id, digest_id=digest.id,
+                    group_key=group.key, group_head=group.last,
+                    analysis=earlier.analysis, model=earlier.model,
+                )  # fmt: skip
+                session.add(copy)
+                own[group.key] = copy
+    keys = {g.key for g in groups}
+    return {key: row.analysis for key, row in own.items() if key in keys}
+
+
+async def _guide_text(services: "Services", info: SubInfo) -> str:
+    if info.guide_version_id is None:
+        return "(no project guide yet)"
+    async with services.sessions() as session:
+        version = await session.get(GuideVersion, info.guide_version_id)
+    if version is None:
+        return "(no project guide yet)"
+    text = read_version(services.subscription_dir(info.id), version.path)
+    return f"(describes commit {version.sha})\n{text}"
+
+
+def _context_line(digest: Digest) -> str:
+    report = digest.report
+    parts = [f"Changes from {digest.from_sha[:12]} to {digest.pending_sha[:12]}."]
+    if report.get("releases"):
+        parts.append(f"New releases (shown separately): {report['releases']}.")
+    if report.get("removed") or report.get("temporary"):
+        parts.append("History was rewritten (a warning is shown separately).")
+    return " ".join(parts)
+
+
+async def _run_id(services: "Services", job: Job) -> int | None:
+    async with services.sessions() as session:
+        return await session.scalar(
+            select(Run.id).where(Run.job_id == job.id).order_by(Run.id.desc()).limit(1)
+        )
+
+
+async def _set_status(services: "Services", digest_id: int, status: DigestStatus) -> None:
+    async with services.sessions() as session, session.begin():
+        await session.execute(update(Digest).where(Digest.id == digest_id).values(status=status))
+
+
+def _info(sub: Subscription) -> SubInfo:
+    return SubInfo(
+        id=sub.id,
+        repo=f"{sub.repo_owner}/{sub.repo_name}",
+        branch=sub.default_branch,
+        chat_id=sub.chat_id,
+        thread_id=sub.thread_id,
+        timezone=sub.timezone,
+        guide_version_id=sub.guide_version_id,
+        guide_sha=sub.guide_sha,
+    )
+
+
+__all__ = ["DigestHeldError", "build_view", "run_digest"]

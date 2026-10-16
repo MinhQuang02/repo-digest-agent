@@ -93,3 +93,10 @@ def admin_cross_checks(subscription_id: int, repo: str, verdict: str, items: lis
         f"🔎 Kiểm chứng chéo ({title}) của subscription #{subscription_id} "
         f"<b>{escape_html(repo)}</b>:\n{lines}"
     )
+
+
+def digest_delayed(repo: str) -> str:
+    return (
+        f"⏳ Bản tin của <b>{escape_html(repo)}</b> đang bị hoãn: dữ liệu từ GitHub chưa khớp "
+        "khi kiểm tra chéo. Bản tin sẽ được gửi ngay khi kiểm tra đạt; quản trị viên đã được báo."
+    )

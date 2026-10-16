@@ -37,6 +37,8 @@ class ScriptedGuideModel:
         self.fail = set(fail or ())
         self.requests: Counter[str] = Counter()
         self.gate: asyncio.Event | None = None  # when set, every request waits for it
+        self.update_delay = 0.0  # seconds each guide-update request takes
+        self.update_settings: list[dict[str, object]] = []
 
     def factory(self) -> Callable[[str], tuple[Model, ModelSettings, str]]:
         return lambda kind: (FunctionModel(stream_function=self.stream), {}, f"scripted {kind}")
@@ -45,6 +47,37 @@ class ScriptedGuideModel:
         self, messages: list[ModelMessage], info: AgentInfo
     ) -> AsyncIterator[str | DeltaToolCalls]:
         prompt = _prompt(messages)
+        if info.output_tools and "<change_group>" in prompt:
+            self.requests["analysis"] += 1
+            files = re.findall(r"^- (\S+?)(?: \(from \S+\))? \[", prompt, re.MULTILINE)
+            category = "tests" if all(".github/" in f or "test" in f for f in files) else "feature"
+            yield _final(info, {
+                "importance": "low" if category == "tests" else "high",
+                "category": category,
+                "breaking": False,
+                "summary": "Thêm một tính năng mới cho ứng dụng demo.",
+                "key_files": files[:1],
+            })  # fmt: skip
+            return
+        if info.output_tools and "<current_guide>" in prompt:
+            self.requests["guide-update"] += 1
+            self.update_settings.append(dict(info.model_settings or {}))
+            await asyncio.sleep(self.update_delay)
+            yield _final(info, {"updates": [
+                {"section": "recent_changes", "markdown": SECTION_TEXT, "reason": "new changes"},
+            ]})  # fmt: skip
+            return
+        if info.output_tools and "<analyses>" in prompt:
+            self.requests["compose"] += 1
+            rows = json.loads(prompt.split("<analyses>")[1].split("</analyses>")[0])
+            notable = [r["key"] for r in rows if r["importance"] != "low"]
+            yield _final(info, {
+                "entries": [{"section": "feature", "groups": notable[:1],
+                             "text": "Thêm tính năng mới cho ứng dụng demo"}] if notable else [],
+                "rest": [r["key"] for r in rows if r["key"] not in notable[:1]],
+                "rest_hint": "thay đổi nhỏ",
+            })  # fmt: skip
+            return
         owned = re.findall(r"^- (\w+) \(", prompt, re.MULTILINE)
         agent = "+".join(owned)
         self.requests[agent] += 1
@@ -81,6 +114,12 @@ class ScriptedGuideModel:
                 tool_call_id=f"w-{name}-{len(messages)}",
             )
         yield calls
+
+
+def _final(info: AgentInfo, args: dict[str, object]) -> DeltaToolCalls:
+    """A call of the run's output tool (structured output)."""
+    name = info.output_tools[0].name
+    return {0: DeltaToolCall(name, json.dumps(args, ensure_ascii=False), tool_call_id="out")}
 
 
 def _prompt(messages: list[ModelMessage]) -> str:

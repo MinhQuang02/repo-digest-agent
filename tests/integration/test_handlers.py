@@ -13,6 +13,7 @@ from repo_digest.storage.models import (
     Checkpoint,
     CommitDiff,
     CommitFacts,
+    Digest,
     GuideVersion,
     Job,
     JobKind,
@@ -301,10 +302,18 @@ async def test_sync_collects_commits_force_pushes_tags_and_releases(
     assert again.details["collection"]["tags"] is None
 
 
-# Digest (phase P2: dry run)
+# Digest: collection and cross-checks (the full pipeline is in test_digest.py)
 
 
-async def test_digest_dry_run_groups_and_cross_checks(
+async def persisted(services: Services, sub: Subscription, kind: JobKind, **payload: object) -> Job:
+    async with services.sessions() as session, session.begin():
+        job = Job(subscription_id=sub.id, kind=kind, scheduled_at=services.clock(), attempt=1,
+                  max_attempts=3, payload=payload, state="done")  # fmt: skip
+        session.add(job)
+    return job
+
+
+async def test_digest_groups_and_cross_checks(
     services: Services, mock_http: respx.MockRouter, github: FakeGitHub, clock: Clock
 ) -> None:
     origin = github.origin
@@ -324,10 +333,13 @@ async def test_digest_dry_run_groups_and_cross_checks(
     github.pull_request(2, rebase1, rebase2)
     github.pull_request(3, ci)
 
-    outcome = await handle(services, job_for(sub, JobKind.DIGEST))
+    outcome = await handle(services, await persisted(services, sub, JobKind.DIGEST))
 
-    report = outcome.details
     assert outcome.result == RunResult.OK
+    async with services.sessions() as session:
+        digest = await session.scalar(select(Digest))
+    assert digest is not None
+    report = digest.report
     assert report["verdict"] == "ok", report["checks"]
     assert report["added"] == 5
     assert [(g["key"], g["style"], len(g["commits"])) for g in report["groups"]] == [
@@ -343,27 +355,8 @@ async def test_digest_dry_run_groups_and_cross_checks(
     assert checks["diff_stats"] == {"checked": 5, "unavailable": 0, "mismatches": []}
     assert checks["ref_chain"]["warnings"] == 0
     assert checks["group_coverage"] == {"uncovered": [], "duplicated": []}
-    async with services.sessions() as session:
-        checkpoints = list(await session.scalars(select(Checkpoint)))
-    assert len(checkpoints) == 1  # a dry run never acknowledges
-    assert sent_texts(mock_http) == []  # nothing to the chat, no admin alert
-
-
-async def test_digest_holds_when_github_counts_differ(
-    services: Services, mock_http: respx.MockRouter, github: FakeGitHub, clock: Clock
-) -> None:
-    base = github.origin.head()
-    sub = await add_active(services.sessions, base, clock() - timedelta(hours=1))
-    chat_ok(mock_http)
-    github.origin.commit("feat: x", {"x.py": "x\n"})
-    github.compare_override = {"status": "ahead", "ahead_by": 2, "behind_by": 0}
-
-    outcome = await handle(services, job_for(sub, JobKind.DIGEST))
-
-    assert outcome.details["verdict"] == "hold"
-    [alert] = sent_texts(mock_http, ADMIN_CHAT)
-    assert "giữ bản tin lại" in alert
-    assert "số commit lệch" in alert
+    assert outcome.details["analysed"] == 3  # the CI group is only counted
+    assert sent_texts(mock_http, ADMIN_CHAT) == []  # clean checks: no admin alert
 
 
 async def test_digest_from_an_older_commit(
@@ -376,11 +369,13 @@ async def test_digest_from_an_older_commit(
     sub = await add_active(services.sessions, origin.head(), clock())
     chat_ok(mock_http)
 
-    outcome = await handle(services, job_for(sub, JobKind.DIGEST, from_sha=old))
+    await handle(services, await persisted(services, sub, JobKind.DIGEST, from_sha=old))
 
-    assert outcome.details["start"]["sha"] == old
-    assert outcome.details["added"] == 3
-    assert outcome.details["checks"]["diff_stats"]["checked"] == 3
+    async with services.sessions() as session:
+        digest = await session.scalar(select(Digest))
+    assert digest is not None
+    assert (digest.from_sha, digest.report["added"]) == (old, 3)
+    assert digest.report["checks"]["diff_stats"]["checked"] == 3
 
 
 async def test_digest_skips_inactive_subscriptions(

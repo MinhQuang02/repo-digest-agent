@@ -7,8 +7,7 @@
     repo-digest-manage ensure-api-role    login role for the api service
     repo-digest-manage ensure-readonly-role  login role for browsing the data
     repo-digest-manage run-digest ID [--from SHA] [--wait]
-                                          queue a digest (until P4: a collection dry
-                                          run) and print its report
+                                          queue a digest now and print its outcome
 
 `ensure-api-role` reads the role's password from API_DATABASE_PASSWORD and its name
 from API_DATABASE_USER (default `repo_digest_api`); it creates the role or updates
@@ -37,6 +36,8 @@ from repo_digest.scheduler.queue import enqueue
 from repo_digest.storage.db import create_engine, session_factory
 from repo_digest.storage.models import (
     Configuration,
+    Delivery,
+    Digest,
     JobKind,
     Run,
     Subscription,
@@ -147,28 +148,57 @@ async def wait_for_run(engine: AsyncEngine, job_id: int, limit: float) -> dict[s
                 select(Run).where(Run.job_id == job_id, Run.finished_at.is_not(None))
             )
             if run is not None:
-                return {"result": run.result, "error": run.error, "details": run.details}
+                digest = await session.scalar(
+                    select(Digest)
+                    .where(Digest.job_id == job_id)
+                    .order_by(Digest.id.desc())
+                    .limit(1)
+                )
+                texts = []
+                if digest is not None:
+                    texts = list(
+                        await session.scalars(
+                            select(Delivery.text)
+                            .where(Delivery.digest_id == digest.id)
+                            .order_by(Delivery.seq)
+                        )
+                    )
+                return {
+                    "result": run.result,
+                    "error": run.error,
+                    "details": run.details,
+                    "digest": {
+                        "status": digest.status,
+                        "from_sha": digest.from_sha,
+                        "pending_sha": digest.pending_sha,
+                        "report": digest.report,
+                    }
+                    if digest
+                    else None,
+                    "messages": texts,
+                }
         await asyncio.sleep(5)
     raise UsageError(f"job {job_id} did not finish within {int(limit)} s")
 
 
 def summarize(report: dict[str, Any]) -> dict[str, Any]:
-    """The parts of a digest report worth printing (the full report stays in `runs`)."""
+    """The parts of a digest worth printing (everything stays in runs and digests)."""
     details = report.get("details") or {}
-    checks = details.get("checks", {})
+    digest = report.get("digest") or {}
+    collection = digest.get("report") or {}
+    checks = collection.get("checks", {})
     return {
         "result": report.get("result"),
         "error": report.get("error"),
-        "verdict": details.get("verdict"),
-        "start": details.get("start"),
-        "head": details.get("head"),
-        "added": details.get("added"),
-        "removed": len(details.get("removed", [])),
-        "temporary": len(details.get("temporary", [])),
-        "groups": len(details.get("groups", [])),
-        "prefiltered": details.get("prefiltered"),
-        "tags": details.get("tags"),
-        "releases": details.get("releases"),
+        "status": digest.get("status"),
+        "kind": details.get("kind"),
+        "range": f"{str(digest.get('from_sha'))[:12]}..{str(digest.get('pending_sha'))[:12]}",
+        "added": collection.get("added"),
+        "groups": details.get("groups"),
+        "analysed": details.get("analysed"),
+        "items": details.get("items"),
+        "messages": details.get("messages"),
+        "verdict": collection.get("verdict"),
         "checks": {
             "commit_count": checks.get("commit_count"),
             "diff_stats": {
@@ -176,11 +206,12 @@ def summarize(report: dict[str, Any]) -> dict[str, Any]:
                 for k, v in checks.get("diff_stats", {}).items()
             },
             "ref_chain": checks.get("ref_chain"),
-            "pagination_overlap": checks.get("pagination_overlap"),
             "group_coverage": checks.get("group_coverage"),
             "warnings": checks.get("warnings"),
         },
-        "limitations": details.get("limitations"),
+        "delivery": details.get("delivery"),
+        "guide": details.get("guide"),
+        "texts": report.get("messages"),
     }
 
 

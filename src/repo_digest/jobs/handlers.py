@@ -7,9 +7,8 @@
 - sync: checks that the repository and the chat are still reachable (pausing and
   resuming the subscription), then runs the LLM-free collection
   (``tracking.collect.sync_repository``);
-- digest: until phase P4, a dry run: collection from the checkpoint to HEAD with
-  every cross-check, stored in the run; nothing is sent to the chat and nothing
-  is acknowledged. Problems go to the admin channel;
+- digest: collection, group analyses, composition, delivery and ack, then the
+  guide update (``digest.pipeline``);
 - rebaseline: builds a new guide at the checkpoint SHA in staging (ADR 0009) and
   swaps it in with one transaction.
 
@@ -57,7 +56,6 @@ from repo_digest.telegram.client import (
 )
 from repo_digest.tracking.collect import (
     Position,
-    collect,
     ensure_mirror,
     latest_checkpoint,
     sync_repository,
@@ -214,7 +212,7 @@ async def run_import(services: Services, job: Job) -> Outcome:
                 subscription_id=sub.id, seq=0, sha=sub.base_sha, observed_at=sub.base_observed_at
             )
         )
-        version = _guide_version(sub.id, sub.base_sha, path, guide, "import")
+        version = _guide_version(sub.id, sub.base_sha, path, guide, "import", services.clock())
         session.add(version)
         await session.flush()
         sub.guide_version_id, sub.guide_sha = version.id, sub.base_sha
@@ -262,7 +260,9 @@ async def run_rebaseline(services: Services, job: Job) -> Outcome:
         sub = await session.get(Subscription, job.subscription_id, with_for_update=True)
         if sub is None:
             return skipped("subscription deleted")
-        version = _guide_version(sub.id, checkpoint.sha, path, guide, "rebaseline")
+        version = _guide_version(
+            sub.id, checkpoint.sha, path, guide, "rebaseline", services.clock()
+        )
         session.add(version)
         await session.flush()
         sub.guide_version_id, sub.guide_sha = version.id, checkpoint.sha
@@ -322,9 +322,12 @@ async def _build_guide(
 
 
 def _guide_version(
-    subscription_id: int, sha: str, path: str, guide: GuideResult, kind: str
+    subscription_id: int, sha: str, path: str, guide: GuideResult, kind: str, now: datetime
 ) -> GuideVersion:
+    # created_at follows the worker's clock: digests acknowledged after it feed the
+    # next guide update.
     return GuideVersion(
+        created_at=now,
         subscription_id=subscription_id,
         sha=sha,
         path=path,
@@ -395,31 +398,21 @@ async def run_sync(services: Services, job: Job) -> Outcome:
 
 
 async def run_digest(services: Services, job: Job) -> Outcome:
-    """Phase P2: a dry run of the collection and cross-checks (no LLM, no message, no ack)."""
-    async with services.sessions() as session:
-        sub = await session.get(Subscription, job.subscription_id)
-        if sub is None or sub.status != SubscriptionStatus.ACTIVE:
-            return skipped("subscription is not active")
-        ctx = services.repo_context(sub)
-        repo_name = _repo_name(sub)
+    """The digest (``digest.pipeline``); ``from_sha`` in the payload starts it earlier."""
+    from repo_digest.digest.pipeline import run_digest as pipeline
+
     start = None
     if from_sha := job.payload.get("from_sha"):
+        async with services.sessions() as session:
+            sub = await session.get(Subscription, job.subscription_id)
+            if sub is None:
+                return skipped("subscription deleted")
+            ctx = services.repo_context(sub)
         start = await _position_of(ctx, str(from_sha))
-    report = await collect(ctx, start=start)
-    issues = list(report["checks"]["warnings"]) + list(report["limitations"])
-    if report["verdict"] == "hold":
-        count = report["checks"]["commit_count"]
-        if count.get("mismatch"):
-            issues.insert(0, f"số commit lệch với GitHub: {count}")
-        coverage = report["checks"]["group_coverage"]
-        if coverage["uncovered"] or coverage["duplicated"]:
-            issues.insert(0, f"nhóm PR không phủ đúng: {coverage}")
-    if issues:
-        await services.admin.notify(
-            messages.admin_cross_checks(job.subscription_id, repo_name, report["verdict"], issues)
-        )
-    report["note"] = "dry run: digest generation and delivery arrive in phase P4"
-    return Outcome(RunResult.OK, report)
+    details = await pipeline(services, job, start)
+    if details is None:
+        return skipped("subscription is not active")
+    return Outcome(RunResult.OK, details)
 
 
 async def _position_of(ctx: RepoContext, sha: str) -> Position:

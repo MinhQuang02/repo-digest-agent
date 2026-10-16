@@ -63,6 +63,13 @@ class JobState(StrEnum):
     CANCELLED = "cancelled"
 
 
+class DigestStatus(StrEnum):
+    COLLECTING = "collecting"  # pending fixed; analyses and composition in progress
+    RENDERED = "rendered"  # messages stored in deliveries; sending in progress
+    ACKED = "acked"  # every message sent, checkpoint advanced
+    ABANDONED = "abandoned"  # superseded before it was rendered
+
+
 class RunResult(StrEnum):
     OK = "ok"
     FAILED = "failed"
@@ -343,3 +350,76 @@ class GuideVersion(Base):
     tokens: Mapped[int] = mapped_column(Integer)
     details: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
     created_at: Mapped[datetime] = _now()
+
+
+class Digest(Base):
+    """One digest from a checkpoint to a fixed ``pending`` HEAD, across job attempts (ADR 0007)."""
+
+    __tablename__ = "digests"
+    __table_args__ = (
+        CheckConstraint(f"status IN ({_values(DigestStatus)})", name="status"),
+        Index("ix_digests_subscription_created", "subscription_id", "created_at"),
+        # At most one digest in progress per subscription.
+        Index(
+            "uq_digests_one_open_per_subscription",
+            "subscription_id",
+            unique=True,
+            postgresql_where=text("status IN ('collecting', 'rendered')"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    subscription_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("subscriptions.id", ondelete="CASCADE")
+    )
+    job_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("jobs.id", ondelete="SET NULL")
+    )
+    status: Mapped[str] = mapped_column(Text, default=DigestStatus.COLLECTING)
+    from_seq: Mapped[int | None] = mapped_column(Integer)  # checkpoint the range starts at
+    from_sha: Mapped[str] = mapped_column(Text)
+    # pending = {sha, tree, observed_at}: what the ack will write, never re-read (§7).
+    pending_sha: Mapped[str] = mapped_column(Text)
+    pending_tree: Mapped[str] = mapped_column(Text)
+    pending_observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    kind: Mapped[str | None] = mapped_column(Text)  # notable, quiet, empty
+    report: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)  # collection
+    draft: Mapped[dict[str, Any] | None] = mapped_column(JSONB)  # composition output
+    created_at: Mapped[datetime] = _now()
+    rendered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    acked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class GroupAnalysis(Base):
+    """The analysis of one pull-request group (map step); reused by retries."""
+
+    __tablename__ = "group_analyses"
+    __table_args__ = (
+        UniqueConstraint("digest_id", "group_key", name="uq_group_analyses_group"),
+        Index("ix_group_analyses_lookup", "subscription_id", "group_key", "group_head"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    subscription_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("subscriptions.id", ondelete="CASCADE")
+    )
+    digest_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("digests.id", ondelete="CASCADE"))
+    group_key: Mapped[str] = mapped_column(Text)
+    group_head: Mapped[str] = mapped_column(Text)  # last commit of the group
+    analysis: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    model: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = _now()
+
+
+class Delivery(Base):
+    """A rendered Telegram message of a digest; ``message_id`` once it was sent."""
+
+    __tablename__ = "deliveries"
+    __table_args__ = (UniqueConstraint("digest_id", "seq", name="uq_deliveries_seq"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    digest_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("digests.id", ondelete="CASCADE"))
+    seq: Mapped[int] = mapped_column(Integer)
+    text: Mapped[str] = mapped_column(Text)
+    message_id: Mapped[int | None] = mapped_column(BigInteger)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

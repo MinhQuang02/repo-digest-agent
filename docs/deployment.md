@@ -136,12 +136,12 @@ Required: `GITHUB_TOKEN` (fine-grained, public repositories read-only),
 `MAX_CONCURRENT_CLONES`, `MAX_CONCURRENT_FETCHES`, `MIN_FREE_DISK_MB`,
 `GITHUB_CONCURRENCY`, `NOISE_MAX_FILE_KB`, `CI_GLOBS`, `TEST_GLOBS`).
 
-## Checking a subscription's collection
+## Running a digest on demand
 
-A digest can be run on demand. Until phase P4 it is a dry run: collection and
-cross-checks only, nothing is sent or acknowledged. `--from` starts the range at
-any earlier commit instead of the checkpoint, which is how the collection was
-verified on sglang (300 commits):
+A digest can be run now (it is sent and acknowledged like a cron digest). `--from`
+starts the range at an earlier commit instead of the checkpoint, which is how the
+collection was verified on sglang (300 commits); `--wait` prints the outcome, the
+cross-checks and the messages:
 
 ```bash
 cd /srv/repo-digest/app
@@ -149,7 +149,8 @@ sudo docker compose --env-file ../.env run --rm -T migrate \
   repo-digest-manage run-digest <id> [--from <sha>] --wait
 ```
 
-The full report is stored in `runs.details`; problems also go to the admin
+The run is in `runs.details`; the collection report, analyses and messages are in
+`digests`, `group_analyses` and `deliveries`. Problems also go to the admin
 channel. Mirrors live in `data/subscriptions/<id>/mirror.git`; the worker deletes
 the directory of a deleted subscription at its next hourly sweep but one.
 

@@ -78,8 +78,9 @@ async def test_import_then_digest_on_cron(
     digest = next(job for job in jobs if job.kind == JobKind.DIGEST)
     assert digest.scheduled_at == active.next_run_at
     report = runs[2].details
-    assert (report["verdict"], report["added"]) == ("ok", 1)
-    assert report["groups"][0]["key"] == "pr-9"
+    assert (report["kind"], report["analysed"]) == ("notable", 1)
+    assert report["delivery"]["sha"] == new
+    assert "#9</a>" in sent_texts(mock_http, -1001)[-1]
 
 
 async def test_failing_job_is_retried_then_reported(

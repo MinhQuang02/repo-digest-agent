@@ -1,10 +1,11 @@
 """Model clients for agent runs (ADR 0010, P0 report §3).
 
-GLM 5.3 is reached through its OpenAI-format endpoint (or the Anthropic format
-when configured). Every request streams, so the client's read timeout is the
-longest silence between chunks: a stalled request is abandoned after
-``LLM_IDLE_TIMEOUT_SECONDS`` and retried by the SDK. Output is capped per request
-and reasoning is set explicitly, since GLM's default reasoning is unbounded.
+GLM 5.3 is reached through the gateway's Anthropic format by default, where
+reasoning is opt-in (ADR 0013); the OpenAI format stays selectable, with
+reasoning set explicitly since it is unbounded there. Every request streams, so
+the client's read timeout is the longest silence between chunks: a stalled
+request is abandoned after ``LLM_IDLE_TIMEOUT_SECONDS`` and retried by the SDK.
+Output is capped per request.
 Opus 5.5 uses the Anthropic API with an explicit effort, prompt caching and the
 server-side refusal fallback.
 """

@@ -39,16 +39,23 @@ def test_summary_keeps_the_report_short() -> None:
     report = {
         "result": "ok",
         "error": None,
-        "details": {
-            "verdict": "warn",
-            "added": 300,
-            "removed": [],
-            "groups": [{}] * 250,
-            "checks": {"diff_stats": {"checked": 300, "mismatches": [{"sha": "x"}] * 40}},
+        "details": {"kind": "notable", "groups": 250, "analysed": 200, "messages": 2},
+        "digest": {
+            "status": "acked",
+            "from_sha": "a" * 40,
+            "pending_sha": "b" * 40,
+            "report": {
+                "verdict": "ok",
+                "added": 300,
+                "checks": {"diff_stats": {"checked": 300, "mismatches": [{"sha": "x"}] * 40}},
+            },
         },
+        "messages": ["📰 …"],
     }
 
     summary = summarize(report)
 
-    assert (summary["verdict"], summary["groups"]) == ("warn", 250)
+    assert (summary["kind"], summary["groups"], summary["verdict"]) == ("notable", 250, "ok")
+    assert summary["range"] == f"{'a' * 12}..{'b' * 12}"
     assert len(summary["checks"]["diff_stats"]["mismatches"]) == 10
+    assert summary["texts"] == ["📰 …"]

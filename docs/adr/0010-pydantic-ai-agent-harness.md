@@ -35,6 +35,8 @@ these harness rules learned in P0:
    reasoning size, tool calls.
 7. Talk to GLM through the OpenAI format (`OpenAIChatModel`); Opus through
    `AnthropicModel` with effort set explicitly and the server-side refusal fallback.
+   *Amended by [ADR 0013](0013-glm-through-the-anthropic-format.md): GLM is reached
+   through the Anthropic format (`AnthropicModel`) by default.*
 
 ## Consequences
 

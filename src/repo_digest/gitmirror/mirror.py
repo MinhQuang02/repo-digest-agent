@@ -358,6 +358,11 @@ class Mirror:
                 sizes[parts[0]] = int(parts[2])
         return sizes
 
+    async def message(self, sha: str) -> str:
+        """The full commit message."""
+        out = await self._run(["log", "-1", "--format=%B", _check(_SHA, sha), "--"])
+        return out.decode(errors="replace").strip()
+
     async def first_parent_log(self, sha: str, limit: int) -> list[str]:
         """``YYYY-MM-DD subject`` of the latest first-parent commits up to ``sha``."""
         out = await self._run(

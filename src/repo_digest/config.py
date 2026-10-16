@@ -73,7 +73,7 @@ class WorkerConfig(ApiConfig):
     opus_model_id: str = "claude-opus-5-5"
     glm_base_url: str | None = None
     glm_api_key: SecretStr | None = None
-    glm_api_format: Literal["openai", "anthropic"] = "openai"
+    glm_api_format: Literal["openai", "anthropic"] = "anthropic"  # ADR 0013
     glm_model_id: str = "z-ai/glm-5.3"
     # Agent runs (ADR 0010, P0 report §5)
     glm_reasoning: Literal["default", "low", "disabled"] = "low"
@@ -86,6 +86,14 @@ class WorkerConfig(ApiConfig):
     guide_agent_concurrency: int = Field(default=3, ge=1, le=6)
     guide_agent_attempts: int = Field(default=3, ge=1, le=10)
     guide_tool_budget_per_section: int = Field(default=60, ge=5)
+    # Digests (phase P4)
+    analysis_concurrency: int = Field(default=4, ge=1, le=16)
+    analysis_tool_budget: int = Field(default=12, ge=1)
+    digest_held_notice_after: int = Field(default=3, ge=1)
+    # The guide update runs after the ack; past its time limit the guide keeps its
+    # version and the next update covers the range (ADR 0009).
+    guide_update_max_tokens: int = Field(default=10_000, ge=1024)
+    guide_update_timeout_seconds: float = Field(default=600.0, gt=0)
     agent_request_limit: int = Field(default=250, ge=10)
     agent_tool_call_limit: int = Field(default=500, ge=10)
     # Tunables
