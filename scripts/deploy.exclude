@@ -13,3 +13,4 @@ __pycache__/
 .env.*
 .deploy.env
 prompt.md
+bao-cao-*.md

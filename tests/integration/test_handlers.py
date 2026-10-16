@@ -6,6 +6,7 @@ import respx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from repo_digest.agent.models import ModelDownError
 from repo_digest.guide.builder import GuideBuildError
 from repo_digest.jobs.handlers import Services, handle, on_final_failure
 from repo_digest.storage.models import (
@@ -427,13 +428,37 @@ async def test_failed_guide_keeps_the_subscription_importing_and_resumes(
     assert pending is not None
     assert pending.status == SubscriptionStatus.IMPORTING
     assert checkpoints == []  # nothing is activated before the guide exists
-    before = sum(guide_model.requests.values())
+
+    def agent_requests() -> int:
+        return sum(n for kind, n in guide_model.requests.items() if kind != "probe")
+
+    before = agent_requests()
 
     outcome = await handle(services, job_for(sub, JobKind.IMPORT))  # the job's next attempt
 
     assert outcome.result == RunResult.OK
     assert [a["agent"] for a in outcome.details["guide"]["agents"]] == ["module_map"]
-    assert sum(guide_model.requests.values()) - before == 2  # module_map only: write, finish
+    assert agent_requests() - before == 2  # module_map only: write, finish
+
+
+async def test_an_import_with_a_dead_model_fails_at_once(
+    services: Services,
+    mock_http: respx.MockRouter,
+    github: FakeGitHub,
+    guide_model: ScriptedGuideModel,
+) -> None:
+    sub = await add_subscription(services.sessions, status=SubscriptionStatus.IMPORTING)
+    mock_http.post(f"{TELEGRAM}/sendMessage").respond(json=telegram_ok())
+    guide_model.down = True
+
+    with pytest.raises(ModelDownError):
+        await handle(services, job_for(sub, JobKind.IMPORT))
+
+    assert guide_model.requests["refused"] == services.config.model_probe_attempts  # no agent ran
+    async with services.sessions() as session:
+        pending = await session.get(Subscription, sub.id)
+    assert pending is not None
+    assert pending.status == SubscriptionStatus.IMPORTING  # the job's retries carry on
 
 
 async def test_rebaseline_swaps_in_a_guide_at_the_checkpoint(

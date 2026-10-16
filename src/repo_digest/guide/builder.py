@@ -26,7 +26,7 @@ from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 
 from repo_digest.agent.harness import ResponseLogger, drain, trim_old_tool_results
-from repo_digest.agent.models import ModelUnavailableError
+from repo_digest.agent.models import ModelDownError, ModelUnavailableError, check_model
 from repo_digest.agent.tools import CODE_TOOLS, CodeDeps
 from repo_digest.config import WorkerConfig
 from repo_digest.gitmirror.mirror import Mirror
@@ -157,6 +157,7 @@ async def build_guide(
     staged = request.staging / "sections"
     staged.mkdir(parents=True, exist_ok=True)
     model, settings, label = models(request.model)
+    await check_model(model, settings, config)  # a dead model fails the job at once
     workspace = await create_workspace(request.mirror, request.sha, request.workspace)
     try:
         parts = await _preprocessing(request, workspace)
@@ -173,7 +174,7 @@ async def build_guide(
         outcomes = await asyncio.gather(*(one(owned) for owned in pending), return_exceptions=True)
         agents, failures = [], []
         for owned, outcome in zip(pending, outcomes, strict=True):
-            if isinstance(outcome, ModelUnavailableError):
+            if isinstance(outcome, ModelUnavailableError | ModelDownError):
                 raise outcome
             if isinstance(outcome, BaseException):
                 failures.append(f"{'+'.join(owned)}: {type(outcome).__name__}: {outcome}")
@@ -257,6 +258,7 @@ async def _run_agent(
         except Exception as exc:  # resume from the staged sections
             last_error = f"{type(exc).__name__}: {str(exc)[:300]}"
             log.warning("guide.agent_failed", agent=deps.label, attempt=attempt, error=last_error)
+            await check_model(model, settings, config)  # a dead model: no point retrying
             continue
         break
     missing = [section for section in owned if section not in deps.saved]

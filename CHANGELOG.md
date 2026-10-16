@@ -61,6 +61,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the validators with a "rewrite it shorter, never cut it" instruction, and
     cut-off texts (open bracket, dangling separator) are sent back: the schema
     limits made GLM cut lines mid-sentence.
+  - Guide builds (import, rebaseline) probe the model first and after a failed
+    agent, so a dead model fails the job in minutes instead of hours.
+  - `CLAUDE.md`: reading order, where to start for a change, invariants, test
+    tooling and VM practice for new sessions; architecture §9, §11, §13–15 now
+    match the code (tools, guide replacement sections, tables, code layout).
   - API documentation for testing: an overview with the test flow, a summary,
     description and documented errors for every endpoint, field descriptions and
     ready-made request examples in Swagger UI (`/docs`, "Try it out" enabled).

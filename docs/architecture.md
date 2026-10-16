@@ -49,7 +49,7 @@ a Vietnamese digest to a Telegram chat.
      Unix socket│         │files
                 ▼         ▼
      ┌─────────────┐   $DATA_DIR/subscriptions/<id>/
-     │  sandbox    │   mirror.git · guide/ · staging/ · reports/
+     │  sandbox    │   mirror.git · guide/ · staging/
      │ no network  │◀─ workspaces/ (mounted read-only)
      └─────────────┘
 ```
@@ -361,8 +361,9 @@ with a fixed structure and a size that stays stable over time.
 
 - Sections change only when the understanding was wrong or the project changed
   substantially; sections 10 and 11 are updated every time.
-- GLM proposes operation patches (add, edit, delete section content); the
-  harness validates them before writing a new version.
+- GLM returns replacement sections (recent changes always, at most two others
+  that became wrong); the harness validates each one before writing a new
+  version (`guide/update.py`).
 - If `removed` contains commits from before the checkpoint (rewritten history),
   the agent re-checks the affected sections.
 - A failed update leaves `guide_sha` behind the checkpoint; the next update
@@ -390,15 +391,18 @@ through the validating `write_section` tool
 | Guide creation | Import, rebaseline | GLM 5.3 (Opus 5.5 selectable), one agent per one or two sections | Preprocessing map | Guide sections, saved through `write_section` |
 | Group analysis (map) | Cron, for each new group that passes the prefilter | GLM 5.3 | Guide, group metadata, filtered file list | Importance, change type, breaking or not, 1–2 sentence Vietnamese summary, key files |
 | Digest composition (reduce) | After the map step | GLM 5.3 | Analyses of (checkpoint, HEAD], releases and tags, warnings | Digest sections + a list covering every group |
-| Guide update | After ack | GLM 5.3 | Guide, analyses just sent | Per-section patch list |
+| Guide update | After ack | GLM 5.3 | Guide, analyses acknowledged since its version | Replacement sections (recent changes + at most two others) |
 
-**Tools** (read-only, executed by the harness):
-`get_change_manifest(range)`, `get_pr(number)`, `get_commit(sha)`,
-`get_diff(group_or_sha, path_glob?, page?)`,
-`read_file(path, ref, start?, end?)` (from the workspace at HEAD, from the mirror
-at any other ref), `search_code(pattern, path_glob?)` (ripgrep in the sandbox),
-`list_dir(path)`, `find_symbol(name)`, `list_releases(range)`,
-`get_activity(range)`.
+**Tools** (read-only):
+
+- Code tools, run by the sandbox on the workspace at the SHA under review
+  (`agent/tools.py`): `list_dir(path)`, `read_file(path, start?, end?)`,
+  `search_code(pattern, path_glob?)` (ripgrep), `find_symbol(name)`.
+- Group analysis only (`digest/analysis.py`): `get_diff(path_glob?, page?)` for
+  the group's diff (noise files left out, 30,000-character pages) and
+  `get_commit(sha)` for a full commit message.
+- Guide agents only (`guide/builder.py`): `write_section(section, markdown)`,
+  which validates and stages a section.
 
 **Prompts and the ReAct loop**
 
@@ -408,8 +412,9 @@ at any other ref), `search_code(pattern, path_glob?)` (ripgrep in the sandbox),
   everything else with tools.
 - Large change sets use map → reduce: groups first, then the digest from their
   analyses.
-- Each run has generous `UsageLimits` and a timeout meant only to stop runaway
-  loops; exceeding them alerts the admin channel.
+- Each run has generous `UsageLimits` meant only to stop runaway loops; there is
+  no time limit that would trade quality for speed (ADR 0007 amendment). Failed
+  runs are retried (three runs per step), with a model probe in between.
 - The harness checks coverage and asks the agent to fill missing groups, a
   bounded number of times.
 
@@ -436,9 +441,9 @@ at any other ref), `search_code(pattern, path_glob?)` (ripgrep in the sandbox),
   The digest is schema output that code validates, renders as HTML and sends.
 - Repository content is always wrapped in markers that label it as data.
 - Links in a digest may only point to `https://github.com/{owner}/{repo}/...`.
-- Guide patches are validated before they are written.
-- Immutable caches (diffs, trees, blobs by SHA) live outside the sandbox, with a
-  TTL or size cap.
+- Guide section replacements are validated before they are written.
+- Diffs are stored per commit in `commit_diffs`; mirrors and workspaces live
+  outside the sandbox, which only reads workspaces.
 
 ## 12. Telegram digest
 
@@ -515,7 +520,7 @@ message type.
 
 ## 13. Storage
 
-**Postgres** (P1 and P2 tables are implemented; the others are indicative).
+**Postgres** (all tables below are implemented; `storage/models.py` is the reference).
 Every subscription-scoped table references `subscriptions(id)` with
 `ON DELETE CASCADE`.
 
@@ -543,8 +548,6 @@ $DATA_DIR/subscriptions/<id>/
   mirror.git/              # bare, blobless git mirror
   guide/versions/<sha>.md  # immutable guide versions
   staging/                 # import / rebaseline work in progress
-  cache/                   # immutable per-SHA artefacts, TTL / size cap
-  reports/<run_id>/        # raw reports, kept N days (default 30)
 $DATA_DIR/workspaces/<id>-<kind>-<sha12>/
                            # snapshot for the sandbox's tools (mounted read-only
                            # there), deleted after the run
@@ -556,30 +559,37 @@ preprocessing step can be led outside the snapshot.
 
 ## 14. Observability
 
-Structured JSON logs with credential redaction, Prometheus metrics, and the
+Structured JSON logs with credential redaction (one `agent.response` line per
+LLM response, `agent.output_rejected` with the reasons, `model.probe_failed`,
+`digest.*` and `job.*` events), every run's details in `runs.details`, and the
 Telegram admin channel for errors, pause/resume notices and a daily heartbeat.
+Metrics and dashboards are phase P5.
 
 ## 15. Code layout
 
 ```text
 src/repo_digest/
-  api/         FastAPI app, routes, schemas
-  scheduler/   job queue, cron, per-subscription locks
-  github/      REST/GraphQL client, rate limits, ETag, retries
-  gitmirror/   per-subscription git mirrors: clone, fetch, history, diffs
-  tracking/    commit sets, activity, PR grouping, tags and releases
-  guide/       project guide: build, validate, patch, versions
-  agent/       harness, tools, prompts, runs, coverage checks
-  sandbox/     client of the sandbox service (the service image lives in docker/)
-  telegram/    Bot API client, HTML rendering, message splitting
-  storage/     Postgres models and migrations, data directory
-  config.py    bootstrap settings
-  logs.py      structured logging
-  worker.py    worker entry point
-tests/         unit/, integration/, fixtures/
-docker/        app and sandbox images
+  api/         FastAPI app (Swagger UI at /docs), routes, schemas
+  scheduler/   cron schedules, planner (digests on cron, hourly syncs), job queue
+  jobs/        job handlers: import, sync, digest (delegates), rebaseline
+  github/      REST/GraphQL client: one queue, rate limits, ETag, retries
+  gitmirror/   per-subscription git mirrors: clone, fetch, history, diffs, snapshots
+  tracking/    LLM-free collection: activity, force-pushes, diffs, noise, PR
+               grouping, ref chain, tags and releases, cross-checks (collect.py)
+  agent/       model clients and probe, harness rules, code tools
+  guide/       project guide: preprocessing, section agents, checks, versions, update
+  digest/      digest pipeline: groups, analysis (map), composition (reduce), texts
+  sandbox/     sandbox service (server) and its client
+  telegram/    Bot API client, message texts, HTML rendering and splitting
+  storage/     Postgres models, migrations, database setup
+  config.py    bootstrap settings and the configuration-table schema
+  logs.py      structured logging with redaction
+  manage.py    operator CLI (configuration, roles, run-digest)
+  worker.py    worker entry point: scheduler loop, job execution, sweeps
+tests/         unit/, integration/ (Postgres), agents.py (scripted LLM), gitrepo.py
+docker/        app image (api, worker, sandbox)
 docs/          architecture.md, deployment.md, adr/
-scripts/       deploy.sh
+scripts/       deploy.sh, vm-set-config.sh
 ```
 
 ## 16. Roadmap

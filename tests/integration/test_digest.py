@@ -23,6 +23,7 @@ from repo_digest.storage.models import (
     SubscriptionStatus,
     TagSnapshot,
 )
+from repo_digest.telegram.client import TelegramError
 from tests.agents import ScriptedGuideModel
 from tests.integration.conftest import (
     ADMIN_CHAT,
@@ -141,7 +142,7 @@ async def test_a_failed_delivery_resumes_without_redoing_the_analysis(
     job = await new_job(services, sub, JobKind.DIGEST)
     mock_http.post(f"{TELEGRAM}/sendMessage").respond(500, json={"ok": False, "error_code": 500})
 
-    with pytest.raises(Exception):  # noqa: B017, PT011 - Telegram is down
+    with pytest.raises(TelegramError, match="sendMessage"):  # Telegram is down
         await handle(services, job)
 
     [digest] = await rows(services, Digest)
@@ -209,7 +210,7 @@ async def test_a_new_cron_run_finishes_the_earlier_digest_first(
     feature = github.origin.commit("feat: x (#1)", {"python/x.py": "x = 1\n"})
     github.pull_request(1, feature)
     mock_http.post(f"{TELEGRAM}/sendMessage").respond(500, json={"ok": False, "error_code": 500})
-    with pytest.raises(Exception):  # noqa: B017, PT011
+    with pytest.raises(TelegramError, match="sendMessage"):
         await handle(services, await new_job(services, sub, JobKind.DIGEST))
     mock_http.post(f"{TELEGRAM}/sendMessage").mock(
         side_effect=lambda request: httpx.Response(200, json=telegram_ok())
@@ -308,7 +309,7 @@ async def test_composition_falls_back_to_the_analyses_after_retries(
     github.pull_request(1, feature)
     guide_model.compose_failures = 1000
 
-    with pytest.raises(Exception):  # noqa: B017, PT011 - the model keeps failing
+    with pytest.raises(RuntimeError, match="scripted compose failure"):
         await handle(services, await new_job(services, sub, JobKind.DIGEST, attempt=4))
     await handle(services, await new_job(services, sub, JobKind.DIGEST, attempt=5))
 

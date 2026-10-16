@@ -239,14 +239,15 @@ async def test_failed_agents_resume_from_staging(tmp_path: Path, origin: Origin)
         staged = {p.stem for p in (request.staging / "sections").glob("*.md")}
         assert staged == {s.name for s in SECTIONS} - {"module_map"}
 
-        first_round = sum(model.requests.values())
+        first_round = sum(n for kind, n in model.requests.items() if kind != "probe")
         result = await build_guide(
             request, sandbox=sandbox, models=model.factory(), config=CONFIG, clock=lambda: NOW
         )
 
     assert set(result.sections) == {s.name for s in SECTIONS}
     assert [a["agent"] for a in result.agents] == ["module_map"]  # nothing else was redone
-    assert sum(model.requests.values()) - first_round == model.requests["module_map"] - 1
+    agent_requests = sum(n for kind, n in model.requests.items() if kind != "probe")
+    assert agent_requests - first_round == model.requests["module_map"] - 1
 
 
 async def test_tool_budget_reminds_then_refuses(tmp_path: Path) -> None:
