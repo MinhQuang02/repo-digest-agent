@@ -16,6 +16,7 @@ from repo_digest.storage.models import (
     SubscriptionStatus,
 )
 from repo_digest.worker import Worker
+from tests.agents import ScriptedGuideModel
 from tests.integration.conftest import (
     ADMIN_CHAT,
     GITHUB_API,
@@ -151,3 +152,44 @@ async def test_data_of_deleted_subscriptions_is_swept_on_the_second_pass(
 
     assert not (root / "999").exists()
     assert (root / str(kept.id) / "mirror.git").exists()
+
+
+async def test_cron_ticks_during_an_import_are_skipped(
+    services: Services,
+    mock_http: respx.MockRouter,
+    github: FakeGitHub,
+    guide_model: ScriptedGuideModel,
+    clock: Clock,
+) -> None:
+    clock.now = clock.now.replace(hour=0, minute=50)  # 07:50 in Ho Chi Minh City
+    sub = await add_subscription(services.sessions, status=SubscriptionStatus.IMPORTING)
+    async with services.sessions() as session, session.begin():
+        await queue.enqueue(session, sub.id, JobKind.IMPORT, scheduled_at=clock())
+    mock_http.post(f"{TELEGRAM}/getChatMember").respond(
+        json={"ok": True, "result": {"status": "member"}}
+    )
+    mock_http.post(f"{TELEGRAM}/sendMessage").respond(json=telegram_ok())
+    guide_model.gate = asyncio.Event()  # the guide agents wait: the import stays running
+    worker = Worker(services, "test-worker")
+
+    await worker.tick()
+    await worker.dispatch()
+    for _ in range(200):  # until the agents are waiting on the model
+        if guide_model.requests:
+            break
+        await asyncio.sleep(0.02)
+    clock.now = clock.now.replace(hour=1, minute=5)  # 08:05: the cron time has passed
+    await worker.tick()
+
+    async with services.sessions() as session:
+        kinds = [job.kind for job in await session.scalars(select(Job))]
+    assert kinds == [JobKind.IMPORT]  # no digest was queued during the import
+
+    guide_model.gate.set()
+    await asyncio.gather(*worker.tasks)
+    async with services.sessions() as session:
+        active = await session.get(Subscription, sub.id)
+    assert active is not None
+    assert active.status == SubscriptionStatus.ACTIVE
+    # The first digest is tomorrow's 08:00: the tick that fell inside the import is skipped.
+    assert active.next_run_at == clock.now.replace(day=16, hour=1, minute=0)

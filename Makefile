@@ -1,7 +1,7 @@
 .DEFAULT_GOAL := help
 UV ?= uv
 
-.PHONY: help install lint format typecheck test test-integration check check-all db-up db-down run-api run-worker migrate deploy vm-config
+.PHONY: help install lint format typecheck test test-integration check check-all db-up db-down run-api run-worker run-sandbox migrate deploy vm-config
 
 help: ## List available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-18s %s\n", $$1, $$2}'
@@ -42,6 +42,9 @@ run-api: ## Run the API locally (reads .env)
 
 run-worker: ## Run the worker locally (reads .env)
 	$(UV) run python -m repo_digest.worker
+
+run-sandbox: ## Run the sandbox service locally (socket data/sandbox.sock, workspaces data/workspaces)
+	$(UV) run python -m repo_digest.sandbox
 
 migrate: ## Apply database migrations to DATABASE_URL
 	$(UV) run alembic upgrade head

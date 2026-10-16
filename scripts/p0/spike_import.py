@@ -6,7 +6,7 @@ path checks, on Opus and on GLM? Writes guide.md, run.json and messages.json to
 --out. Keys come from the environment or .env (see .env.example, P0 section).
 Throwaway code: the production agent is built in P3.
 
-    uv run --group spike python scripts/p0/spike_import.py --model opus \
+    uv run python scripts/p0/spike_import.py --model opus \
         --snapshot data/p0/sglang-head --mirror data/p0/sglang.git \
         --repo sgl-project/sglang --out data/p0/guide-opus
 """

@@ -36,6 +36,10 @@ class Settings(BaseSettings):
         default=Path("data"),
         description="Root of per-subscription data (git mirrors, guides, workspaces, reports)",
     )
+    sandbox_socket: Path = Field(
+        default=Path("data/sandbox.sock"),
+        description="Unix socket of the sandbox service (ADR 0004)",
+    )
     log_level: LogLevel = "INFO"
     log_format: LogFormat = "json"
     api_host: str = "127.0.0.1"
@@ -62,7 +66,7 @@ class ApiConfig(BaseModel):
 
 
 class WorkerConfig(ApiConfig):
-    """Everything the worker needs. LLM settings are optional until phases P3/P4."""
+    """Everything the worker needs. LLM keys are needed once a guide is built."""
 
     telegram_admin_chat_id: int
     anthropic_api_key: SecretStr | None = None
@@ -71,6 +75,19 @@ class WorkerConfig(ApiConfig):
     glm_api_key: SecretStr | None = None
     glm_api_format: Literal["openai", "anthropic"] = "openai"
     glm_model_id: str = "z-ai/glm-5.3"
+    # Agent runs (ADR 0010, P0 report §5)
+    glm_reasoning: Literal["default", "low", "disabled"] = "low"
+    glm_max_tokens: int = Field(default=16_000, ge=1024)
+    agent_planning_max_tokens: int = Field(default=4096, ge=512)
+    # Longest silence of a streamed response; GLM under load waits up to ~200 s
+    # before its first chunk.
+    llm_idle_timeout_seconds: float = Field(default=300.0, gt=0)
+    opus_effort: Literal["low", "medium", "high", "xhigh", "max"] = "xhigh"
+    guide_agent_concurrency: int = Field(default=3, ge=1, le=6)
+    guide_agent_attempts: int = Field(default=3, ge=1, le=10)
+    guide_tool_budget_per_section: int = Field(default=60, ge=5)
+    agent_request_limit: int = Field(default=250, ge=10)
+    agent_tool_call_limit: int = Field(default=500, ge=10)
     # Tunables
     max_concurrent_jobs: int = Field(default=2, ge=1, le=32)
     poll_interval_seconds: float = Field(default=30.0, gt=0)

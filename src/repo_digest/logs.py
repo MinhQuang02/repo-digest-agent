@@ -16,8 +16,12 @@ from structlog.typing import EventDict, Processor, WrappedLogger
 from repo_digest.config import LogFormat, LogLevel
 
 REDACTED = "***"
+# Credential-like keys (github_token, glm_api_key, Authorization), but not counters
+# such as input_tokens.
 _SENSITIVE_KEY = re.compile(
-    r"token|secret|password|passwd|api_?key|authorization|cookie|credential", re.IGNORECASE
+    r"(^|[-_])(token|secret|password|passwd|api[-_]?key|authorization|cookies?|credentials?)"
+    r"($|[-_])",
+    re.IGNORECASE,
 )
 
 

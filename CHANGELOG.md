@@ -36,6 +36,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     pauses and resumes subscriptions on repository or chat problems. Guide
     building and digests are placeholders.
   - Docker image, `compose.yaml` (VM) and `compose.dev.yaml`; `scripts/vm-set-config.sh`.
+- Phase P3 (import and guide):
+  - Sandbox service (ADR 0004): network-less, read-only, no credentials; Unix
+    socket protocol with `list_dir`, `read_file`, `search_code` (ripgrep) and
+    `find_symbol`, confined to workspaces, with timeouts, `prlimit` and output caps.
+  - Workspaces: snapshots with symbolic links neutralized; LLM-free preprocessing
+    map (tree, languages, multi-language symbol outline, docs, manifests,
+    history, churn, releases), sliced per agent.
+  - Agent harness on Pydantic AI (ADR 0010): GLM and Opus clients, streaming with
+    an idle timeout, per-response logging, runaway and empty responses retried
+    alone, small output cap until a run is productive, context trimming.
+  - Guide builder: six narrow section agents (ADR 0011) in parallel, validated
+    `write_section` into staging, resumable retries, whole-guide check; immutable
+    guide versions, `guide_versions` table and `subscriptions.guide_version_id`.
+  - Import builds the guide before activation (one transaction); `/rebaseline`
+    builds at the checkpoint SHA and swaps in one transaction.
+  - Per-section tool budget for guide agents, 300 s streaming idle timeout;
+    stricter path checks (bare file and directory names are abbreviations).
+  - ADR 0013 (proposed): GLM through the Anthropic format.
+  - Log redaction no longer masks token counters such as `input_tokens`.
 - Phase P2 (collection):
   - Per-subscription blobless git mirrors with bounded clones and fetches, low
     priority, a disk guard, batched blob downloads, diffs with renames and line

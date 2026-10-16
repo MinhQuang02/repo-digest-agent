@@ -27,6 +27,8 @@ def test_redact_secrets_masks_credential_keys() -> None:
         "glm_api_key": "k",
         "password": "p",
         "repo": "sgl-project/sglang",
+        "input_tokens": 1200,
+        "secret": "s",
     }
 
     out = redact_secrets(None, "info", event)
@@ -36,6 +38,8 @@ def test_redact_secrets_masks_credential_keys() -> None:
     assert out["glm_api_key"] == REDACTED
     assert out["password"] == REDACTED
     assert out["repo"] == "sgl-project/sglang"
+    assert out["input_tokens"] == 1200
+    assert out["secret"] == REDACTED
     assert out["event"] == "github.request"
 
 

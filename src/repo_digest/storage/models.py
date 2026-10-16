@@ -115,6 +115,10 @@ class Subscription(Base):
     base_sha: Mapped[str | None] = mapped_column(Text)
     base_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     guide_sha: Mapped[str | None] = mapped_column(Text)
+    # The current guide (ADR 0009: it describes guide_sha, which may lag the checkpoint).
+    guide_version_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("guide_versions.id", ondelete="SET NULL", use_alter=True)
+    )
     next_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_digest_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -320,3 +324,22 @@ class Release(Base):
     first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     baseline: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class GuideVersion(Base):
+    """An immutable guide version: the file it is stored in and how it was built."""
+
+    __tablename__ = "guide_versions"
+    __table_args__ = (Index("ix_guide_versions_subscription", "subscription_id", "created_at"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    subscription_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("subscriptions.id", ondelete="CASCADE")
+    )
+    sha: Mapped[str] = mapped_column(Text)
+    path: Mapped[str] = mapped_column(Text)  # relative to the subscription's data directory
+    model: Mapped[str] = mapped_column(Text)
+    kind: Mapped[str] = mapped_column(Text)  # import, rebaseline, update
+    tokens: Mapped[int] = mapped_column(Integer)
+    details: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    created_at: Mapped[datetime] = _now()

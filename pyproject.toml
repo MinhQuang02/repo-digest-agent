@@ -19,6 +19,7 @@ dependencies = [
     "fastapi>=0.143.1",
     "httpx>=0.28.1",
     "pydantic>=2.14.1",
+    "pydantic-ai-slim[anthropic,openai]>=2.56.0",
     "pydantic-settings>=2.16.0",
     "sqlalchemy[asyncio]>=2.1.4",
     "structlog>=26.1.0",
@@ -37,18 +38,13 @@ dev = [
     "pytest-asyncio>=1.4.0",
     "pytest-cov>=7.1.0",
     "respx>=0.23.1",
+    "ripgrep>=15.1.0",  # rg for the sandbox tests (the image installs it with apt)
     "ruff>=0.17.0",
     "testcontainers[postgres]>=4.15.0",
     "types-croniter>=6.2.4.20261006",
 ]
-# P0 survey and harness spike (scripts/p0/).
-spike = [
-    "pydantic-ai-slim[anthropic,openai]>=2.56.0",
-    "ripgrep>=15.1.0",
-]
-
 [tool.uv]
-default-groups = ["dev", "spike"]
+default-groups = ["dev"]
 
 [build-system]
 requires = ["uv_build>=0.12.21,<0.13.0"]

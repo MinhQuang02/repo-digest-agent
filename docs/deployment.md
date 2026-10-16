@@ -10,7 +10,7 @@ over SSH: there is no registry and no CI pipeline yet.
 |---|---|---|
 | Postgres | `compose.dev.yaml` (`make db-up`), published on `127.0.0.1:5432` | `compose.yaml` service, published only on the VM's loopback (`127.0.0.1:5432`) |
 | api, worker | `make run-api`, `make run-worker` on the host (uv) | `compose.yaml` services built from `docker/app.Dockerfile` |
-| sandbox | (phase P3) | (phase P3) `docker/sandbox.Dockerfile`, `network_mode: none` |
+| sandbox | `make run-sandbox` (socket `data/sandbox.sock`) | `compose.yaml` service from the app image, `network_mode: none` |
 | Bootstrap settings | `.env` at the repository root (from `.env.example`) | `/srv/repo-digest/.env` (`chmod 600`) |
 | Secrets | `configuration` table in the dev database | `configuration` table on the VM ([ADR 0005](adr/0005-secrets-in-configuration-table.md)) |
 
@@ -29,7 +29,7 @@ Network exposure (security groups, firewall) is managed by the operator.
 | postgres | 512 MiB | Small dataset |
 | api | 256 MiB | |
 | worker | 1.5 GiB | git, HTTP, LLM calls; one clone and two fetches at a time ([ADR 0002](adr/0002-git-mirrors-for-history-and-diffs.md)) |
-| sandbox | 768 MiB | (phase P3) ripgrep and symbol indexing, per-call limits |
+| sandbox | 768 MiB | ripgrep under `prlimit`, 1 CPU, 256 PIDs, per-call timeouts and output caps |
 | OS + page cache | ~0.8 GiB | swap absorbs peaks |
 
 - **Disk:** the 60 GB data disk (ext4, label `repo-digest`) is mounted at
@@ -51,6 +51,9 @@ Network exposure (security groups, firewall) is managed by the operator.
   .env        # bootstrap settings and database passwords, chmod 600, never synced
   app/        # code, synced by scripts/deploy.sh (rsync --delete)
   data/       # DATA_DIR, owned by uid 10001 (the containers' user)
+    workspaces/  # snapshots for the sandbox; create it owned by uid 10001 before
+                 # the first deploy (`sudo install -d -o 10001 -g 10001 …`), or Docker
+                 # creates it as root for the sandbox's bind mount
   postgres/   # Postgres data directory
 ```
 
@@ -74,7 +77,8 @@ API_PORT=8000
 | `postgres` | `127.0.0.1:5432` | `postgres/` | owner | |
 | `migrate` | none | none | owner | runs `alembic upgrade head`, `repo-digest-manage ensure-api-role` and `ensure-readonly-role`, then exits; api and worker start only after it succeeded |
 | `api` | `${API_BIND}:${API_PORT}` | none | `repo_digest_api` (member of `digest_api`) | `api_configuration` view: `GITHUB_TOKEN`, `TELEGRAM_BOT_TOKEN`, `IMPORT_MODEL_DEFAULT` |
-| `worker` | none | `data/` read-write | owner | all of `configuration` |
+| `worker` | none | `data/` read-write, sandbox socket | owner | all of `configuration` |
+| `sandbox` | none (`network_mode: none`) | `data/workspaces/` read-only, sandbox socket | none | none: no credentials, read-only root filesystem, all capabilities dropped |
 
 Ports published by Docker bypass host firewalls such as ufw. Restrict exposure
 with `API_BIND` or with network-level rules outside the VM.
@@ -126,7 +130,8 @@ sudo docker compose --env-file ../.env restart api worker   # configuration is r
 ```
 
 Required: `GITHUB_TOKEN` (fine-grained, public repositories read-only),
-`TELEGRAM_BOT_TOKEN`, `TELEGRAM_ADMIN_CHAT_ID`. The other keys are optional; see
+`TELEGRAM_BOT_TOKEN`, `TELEGRAM_ADMIN_CHAT_ID`, and for guides `GLM_BASE_URL` and
+`GLM_API_KEY` (or `ANTHROPIC_API_KEY` for subscriptions importing with Opus). The other keys are optional; see
 `WorkerConfig` in `src/repo_digest/config.py` (collection tunables:
 `MAX_CONCURRENT_CLONES`, `MAX_CONCURRENT_FETCHES`, `MIN_FREE_DISK_MB`,
 `GITHUB_CONCURRENCY`, `NOISE_MAX_FILE_KB`, `CI_GLOBS`, `TEST_GLOBS`).

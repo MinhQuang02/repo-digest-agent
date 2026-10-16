@@ -5,11 +5,11 @@ cron schedule, posts a Vietnamese digest of the technical changes on the default
 branch to a Telegram chat: notable pull requests, releases and tags, breaking
 changes, and force-pushes that rewrote history.
 
-> **Status:** pre-alpha. Phases P1 (foundation) and P2 (collection) are done:
-> the API, scheduler, job queue, Telegram integration, git mirrors, hourly sync
-> and cross-checks run. Project guides and digests arrive in phases P3–P4 (see
-> the [roadmap](docs/architecture.md#16-roadmap)); until then the cron digest is
-> a dry run of the collection.
+> **Status:** pre-alpha. Phases P1 (foundation), P2 (collection) and P3 (import
+> and guide) are done: the API, scheduler, job queue, Telegram integration, git
+> mirrors, hourly sync, cross-checks, the sandbox and project guides run. Digests
+> arrive in phase P4 (see the [roadmap](docs/architecture.md#16-roadmap)); until
+> then the cron digest is a dry run of the collection.
 
 ## Features
 

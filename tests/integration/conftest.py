@@ -23,6 +23,7 @@ from repo_digest.storage.models import Checkpoint, Subscription, SubscriptionSta
 from repo_digest.telegram.admin import AdminNotifier
 from repo_digest.telegram.client import API_URL as TELEGRAM_API
 from repo_digest.telegram.client import TelegramClient
+from tests.agents import ScriptedGuideModel, sandbox_service
 from tests.gitrepo import Origin
 from tests.integration.fakegithub import FakeGitHub
 
@@ -139,11 +140,17 @@ def github(mock_http: respx.MockRouter, origin: Origin) -> FakeGitHub:
 
 
 @pytest.fixture
+def guide_model() -> ScriptedGuideModel:
+    return ScriptedGuideModel()
+
+
+@pytest.fixture
 async def services(
     sessions: async_sessionmaker[AsyncSession],
     clock: Clock,
     mock_http: respx.MockRouter,
     origin: Origin,
+    guide_model: ScriptedGuideModel,
     tmp_path: Path,
 ) -> AsyncIterator[Services]:
     github = GitHubClient("github_pat_test", sleep=_no_sleep)
@@ -157,17 +164,21 @@ async def services(
             "MAX_CONCURRENT_JOBS": "2",
         },
     )
-    yield Services(
-        sessions=sessions,
-        github=github,
-        telegram=telegram,
-        admin=AdminNotifier(telegram, ADMIN_CHAT),
-        config=config,
-        clock=clock,
-        data_dir=tmp_path / "data",
-        git_url=lambda owner, name: origin.url,
-        git_protocols="file",
-    )
+    async with sandbox_service(tmp_path / "data" / "workspaces") as sandbox:
+        yield Services(
+            sessions=sessions,
+            github=github,
+            telegram=telegram,
+            admin=AdminNotifier(telegram, ADMIN_CHAT),
+            config=config,
+            clock=clock,
+            data_dir=tmp_path / "data",
+            git_url=lambda owner, name: origin.url,
+            git_protocols="file",
+            sandbox=sandbox,
+            workspaces_dir=tmp_path / "data" / "workspaces",
+            models=guide_model.factory(),
+        )
     await github.aclose()
     await telegram.aclose()
 

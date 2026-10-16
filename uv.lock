@@ -927,6 +927,7 @@ dependencies = [
     { name = "fastapi" },
     { name = "httpx" },
     { name = "pydantic" },
+    { name = "pydantic-ai-slim", extra = ["anthropic", "openai"] },
     { name = "pydantic-settings" },
     { name = "sqlalchemy", extra = ["asyncio"] },
     { name = "structlog" },
@@ -941,13 +942,10 @@ dev = [
     { name = "pytest-asyncio" },
     { name = "pytest-cov" },
     { name = "respx" },
+    { name = "ripgrep" },
     { name = "ruff" },
     { name = "testcontainers" },
     { name = "types-croniter" },
-]
-spike = [
-    { name = "pydantic-ai-slim", extra = ["anthropic", "openai"] },
-    { name = "ripgrep" },
 ]
 
 [package.metadata]
@@ -958,6 +956,7 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.143.1" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "pydantic", specifier = ">=2.14.1" },
+    { name = "pydantic-ai-slim", extras = ["anthropic", "openai"], specifier = ">=2.56.0" },
     { name = "pydantic-settings", specifier = ">=2.16.0" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.4" },
     { name = "structlog", specifier = ">=26.1.0" },
@@ -972,13 +971,10 @@ dev = [
     { name = "pytest-asyncio", specifier = ">=1.4.0" },
     { name = "pytest-cov", specifier = ">=7.1.0" },
     { name = "respx", specifier = ">=0.23.1" },
+    { name = "ripgrep", specifier = ">=15.1.0" },
     { name = "ruff", specifier = ">=0.17.0" },
     { name = "testcontainers", extras = ["postgres"], specifier = ">=4.15.0" },
     { name = "types-croniter", specifier = ">=6.2.4.20261006" },
-]
-spike = [
-    { name = "pydantic-ai-slim", extras = ["anthropic", "openai"], specifier = ">=2.56.0" },
-    { name = "ripgrep", specifier = ">=15.1.0" },
 ]
 
 [[package]]

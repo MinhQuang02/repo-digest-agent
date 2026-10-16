@@ -1,16 +1,19 @@
 from datetime import UTC, datetime, timedelta
 
 import httpx
+import pytest
 import respx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from repo_digest.guide.builder import GuideBuildError
 from repo_digest.jobs.handlers import Services, handle, on_final_failure
 from repo_digest.storage.models import (
     ActivityEvent,
     Checkpoint,
     CommitDiff,
     CommitFacts,
+    GuideVersion,
     Job,
     JobKind,
     Release,
@@ -19,6 +22,7 @@ from repo_digest.storage.models import (
     SubscriptionStatus,
     TagSnapshot,
 )
+from tests.agents import ScriptedGuideModel
 from tests.integration.conftest import (
     ADMIN_CHAT,
     GITHUB_API,
@@ -77,6 +81,17 @@ async def test_import_records_base_clones_and_activates_in_one_step(
     assert list(snapshot.tags) == ["v0.1"]
     assert release is not None
     assert release.baseline  # published before the import: never reported
+    async with services.sessions() as session:
+        version = await session.scalar(select(GuideVersion))
+    assert version is not None
+    assert (updated.guide_version_id, updated.guide_sha) == (version.id, head)
+    assert (version.sha, version.kind, version.model) == (head, "import", "scripted glm")
+    guide_file = services.subscription_dir(sub.id) / version.path
+    assert guide_file.read_text().count("\n## ") == 11
+    assert not (services.subscription_dir(sub.id) / "staging").exists() or not any(
+        (services.subscription_dir(sub.id) / "staging").iterdir()
+    )
+    assert outcome.details["guide"]["tokens"] == version.tokens
     [ready] = sent_texts(mock_http, -1001)
     assert "đã sẵn sàng" in ready
     assert "08:00 16/10/2026" in ready
@@ -395,3 +410,55 @@ async def test_many_annotated_tags_are_peeled_with_git(
         snapshot = await session.scalar(select(TagSnapshot))
     assert snapshot is not None
     assert {tag["commit"] for tag in snapshot.tags.values()} == {origin.head()}
+
+
+async def test_failed_guide_keeps_the_subscription_importing_and_resumes(
+    services: Services,
+    mock_http: respx.MockRouter,
+    github: FakeGitHub,
+    guide_model: ScriptedGuideModel,
+) -> None:
+    sub = await add_subscription(services.sessions, status=SubscriptionStatus.IMPORTING)
+    mock_http.post(f"{TELEGRAM}/sendMessage").respond(json=telegram_ok())
+    guide_model.fail = {"module_map"}
+    flaky = Services(**{**services.__dict__, "config": services.config.model_copy(
+        update={"guide_agent_attempts": 1})})  # fmt: skip
+
+    with pytest.raises(GuideBuildError, match="module_map"):
+        await handle(flaky, job_for(sub, JobKind.IMPORT))
+    async with services.sessions() as session:
+        pending = await session.get(Subscription, sub.id)
+        checkpoints = list(await session.scalars(select(Checkpoint)))
+    assert pending is not None
+    assert pending.status == SubscriptionStatus.IMPORTING
+    assert checkpoints == []  # nothing is activated before the guide exists
+    before = sum(guide_model.requests.values())
+
+    outcome = await handle(services, job_for(sub, JobKind.IMPORT))  # the job's next attempt
+
+    assert outcome.result == RunResult.OK
+    assert [a["agent"] for a in outcome.details["guide"]["agents"]] == ["module_map"]
+    assert sum(guide_model.requests.values()) - before == 2  # module_map only: write, finish
+
+
+async def test_rebaseline_swaps_in_a_guide_at_the_checkpoint(
+    services: Services, mock_http: respx.MockRouter, github: FakeGitHub, clock: Clock
+) -> None:
+    origin = github.origin
+    base = origin.head()
+    sub = await add_active(services.sessions, base, clock() - timedelta(hours=1))
+    origin.commit("feat: later work", {"python/later.py": "x = 1\n"})  # HEAD moves on
+    mock_http.post(f"{TELEGRAM}/sendMessage").respond(json=telegram_ok())
+
+    outcome = await handle(services, job_for(sub, JobKind.REBASELINE, model="opus"))
+
+    assert outcome.result == RunResult.OK
+    assert outcome.details["sha"] == base  # the checkpoint, not HEAD (ADR 0009)
+    async with services.sessions() as session:
+        updated = await session.get(Subscription, sub.id)
+        version = await session.scalar(select(GuideVersion))
+    assert updated is not None
+    assert version is not None
+    assert (updated.guide_version_id, updated.guide_sha) == (version.id, base)
+    assert (version.kind, version.model) == ("rebaseline", "scripted opus")
+    assert "guide mới" in sent_texts(mock_http, ADMIN_CHAT)[0]

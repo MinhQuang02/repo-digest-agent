@@ -317,28 +317,45 @@ with a fixed structure and a size that stays stable over time.
 
 **Rules**
 
-- Each section has its own configurable token cap **(P3)**.
+- Each section has its own token cap (tokens estimated as characters / 4):
+  overview 600, architecture 2000, module map 4000, public surface 2500, core
+  concepts 1500, conventions 1500, dependencies 1000, hot spots 1000, direction
+  800, recent changes 1500; every section needs at least 120 tokens and 2 cited
+  paths (`guide/sections.py`).
 - Every statement points to a concrete path in the repository.
 - The guide describes the project **at its `guide_sha`**, which normally equals
   the checkpoint ([ADR 0009](adr/0009-guide-tracks-its-own-sha.md)).
 - The guide is an index for orientation, not a source of truth: the agent
   verifies with tools before asserting anything.
-- Each version is stored as an immutable file `guide/versions/<sha>.md`;
-  Postgres holds the pointer to the current one.
+- Each version is stored as an immutable, read-only file
+  `guide/versions/<sha>.md` (`<sha>.2.md`, … when a rebaseline describes the same
+  SHA again), with a `guide_versions` row (model, kind, size, per-section and
+  per-agent statistics). `subscriptions.guide_version_id` points at the current
+  one and `subscriptions.guide_sha` records the SHA it describes.
 
 **Creation at import**
 
 1. LLM-free preprocessing of the snapshot at `base_sha`: directory tree,
-   languages, symbol outline, README and docs, `.gitattributes`, recent releases
-   and pull requests.
-2. Narrow agents, each owning one or two sections, explore selectively from the
-   preprocessing map (ADR 0011).
+   languages, symbol outline (Python by AST; Go, Rust, TypeScript/JavaScript,
+   Java/Kotlin and C/C++/CUDA by pattern), README and docs, manifests,
+   `.gitattributes`, recent first-parent commits, 90-day churn and releases.
+2. Six narrow agents (overview + architecture, module map, public surface, core
+   concepts + conventions, dependencies + hot spots, direction + recent changes),
+   at most three at a time, explore selectively from the parts of the map their
+   sections need (ADR 0011). An agent that fails is retried a bounded number of
+   times.
 3. Each section is validated when it is saved (size bounds, minimum number of
    cited paths, full paths that exist, no abbreviated notation); a rejected
    section is fixed alone. The accepted sections are then assembled and the whole
    guide is checked once more.
 4. Every intermediate result (preprocessing map, accepted sections) lives in
-   staging, so a retry never calls the model again for work already done.
+   `staging/<import|rebaseline>-<sha12>/`, so a retry (job attempt, worker
+   restart, `/retry`) never calls the model again for work already done. Staging
+   is removed once the version is stored.
+5. Import: the guide pointer, checkpoint #0, `next_run_at` and the state change in
+   one transaction. Rebaseline: the guide is built at the checkpoint SHA and the
+   pointer moves in one transaction; while it runs, the subscription's other jobs
+   wait (one job per subscription at a time).
 
 **Update after each digest**
 
@@ -355,9 +372,14 @@ with a fixed structure and a size that stays stable over time.
 
 **Harness:** Pydantic AI for both GLM and Opus
 ([ADR 0010](adr/0010-pydantic-ai-agent-harness.md)), chosen after the P0 spike.
-Every run streams with an idle timeout, caps output per request, retries runaway
-responses individually, bounds its context and logs every response. GLM is
-reached through its OpenAI-format endpoint.
+Every run streams with an idle timeout (300 s), caps output per request (a small
+cap until the run has produced a tool call or text), retries runaway and empty
+responses individually, bounds its context and logs every response. Guide agents
+also get a tool budget per section: past it, tool results remind the agent to
+write; at twice it, the tools refuse. GLM is reached through its OpenAI-format
+endpoint by default; [ADR 0013](adr/0013-glm-through-the-anthropic-format.md)
+(proposed) switches the default to the Anthropic format, which the VM already
+uses.
 
 **Import:** several narrow agents, each owning one or two guide sections, run
 from the shared preprocessing map, possibly in parallel, and save their sections
@@ -471,7 +493,8 @@ Every subscription-scoped table references `subscriptions(id)` with
 | `releases` | GitHub id, tag, URL, `published_at`, `first_seen_at`, `deleted_at`, `baseline` |
 | `commit_diffs` | Per commit: parents, tree, author, dates, subject, `files` (path, status, line counts, submodule, noise reason), totals, `patch` (commits that left the branch) |
 | `commit_prs` | Per commit: GitHub's additions, deletions, changed files and merged pull requests |
-| `group_analyses`, `guide_versions` | Derived data per subscription (P3, P4) |
+| `guide_versions` | `sha`, `path` (under the data directory), `model`, `kind` (import, rebaseline, update), `tokens`, `details` (sections, agents) |
+| `group_analyses` | Derived data per subscription (P4) |
 
 **Data directory of one subscription**
 
@@ -481,9 +504,15 @@ $DATA_DIR/subscriptions/<id>/
   guide/versions/<sha>.md  # immutable guide versions
   staging/                 # import / rebaseline work in progress
   cache/                   # immutable per-SHA artefacts, TTL / size cap
-  workspaces/<run_id>/     # snapshot for code tools, deleted after the run
   reports/<run_id>/        # raw reports, kept N days (default 30)
+$DATA_DIR/workspaces/<id>-<kind>-<sha12>/
+                           # snapshot for the sandbox's tools (mounted read-only
+                           # there), deleted after the run
 ```
+
+Workspaces are `git archive` extractions in which every symbolic link has been
+replaced by a small text file naming its target, so no tool, check or
+preprocessing step can be led outside the snapshot.
 
 ## 14. Observability
 

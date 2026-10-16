@@ -1,0 +1,76 @@
+"""Read-only code tools (architecture §9), executed by the sandbox service.
+
+Tool results are repository content, wrapped in markers that label them as data
+(architecture §11). A tool error becomes a retry prompt for the model.
+
+Without a planning step, a model can keep exploring instead of answering. A run can
+therefore get a tool budget: past it, every result reminds the model to finish; at
+twice the budget, the tools refuse, so the run converges on its output.
+"""
+
+from dataclasses import dataclass, field
+from typing import Any
+
+from pydantic_ai import ModelRetry, RunContext
+
+from repo_digest.agent.harness import AgentStats
+from repo_digest.sandbox.client import SandboxClient, ToolError
+
+
+@dataclass
+class CodeDeps:
+    sandbox: SandboxClient
+    workspace: str  # name of the workspace under the sandbox's root
+    label: str
+    stats: AgentStats = field(default_factory=AgentStats)
+    tool_budget: int | None = None
+    tools_used: int = 0
+
+
+BUDGET_REMINDER = (
+    "[You have used {used} of your {budget} exploration calls. Save your remaining "
+    "sections now with write_section; explore further only to fill a specific gap.]"
+)
+BUDGET_EXHAUSTED = (
+    "Exploration budget used up ({used} calls). Write your remaining sections now with "
+    "write_section from what you have learned."
+)
+
+
+async def _call(ctx: RunContext[Any], op: str, **args: Any) -> str:
+    deps: CodeDeps = ctx.deps
+    deps.tools_used += 1
+    budget = deps.tool_budget
+    if budget and deps.tools_used > 2 * budget:
+        raise ModelRetry(BUDGET_EXHAUSTED.format(used=deps.tools_used - 1))
+    try:
+        output = await deps.sandbox.call(op, deps.workspace, **args)
+    except ToolError as exc:
+        raise ModelRetry(str(exc)) from None
+    result = f"<repository_data>\n{output}\n</repository_data>"
+    if budget and deps.tools_used > budget:
+        result += "\n" + BUDGET_REMINDER.format(used=deps.tools_used, budget=budget)
+    return result
+
+
+async def list_dir(ctx: RunContext[Any], path: str = ".") -> str:
+    """List a directory of the repository: entries with their size in bytes."""
+    return await _call(ctx, "list_dir", path=path)
+
+
+async def read_file(ctx: RunContext[Any], path: str, start: int = 1, end: int | None = None) -> str:
+    """Read lines start..end (1-based, inclusive, at most 800) of a repository file."""
+    return await _call(ctx, "read_file", path=path, start=start, end=end)
+
+
+async def search_code(ctx: RunContext[Any], pattern: str, path_glob: str | None = None) -> str:
+    """Search the repository with a ripgrep regular expression, optionally within a glob."""
+    return await _call(ctx, "search_code", pattern=pattern, path_glob=path_glob)
+
+
+async def find_symbol(ctx: RunContext[Any], name: str) -> str:
+    """Find where a class, function, struct or type with exactly this name is defined."""
+    return await _call(ctx, "find_symbol", name=name)
+
+
+CODE_TOOLS = (list_dir, read_file, search_code, find_symbol)

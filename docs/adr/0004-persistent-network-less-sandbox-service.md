@@ -46,6 +46,12 @@ it afterwards.
   (`restart: unless-stopped`) and the worker retries the call.
 - If tools ever need to execute repository code (builds, tests), revisit with
   option c.
+- Implementation notes (P3): the service runs from the app image; the socket lives
+  on a named volume shared with the worker; `prlimit` sets CPU time and address
+  space but not the process count, because `RLIMIT_NPROC` counts every process of
+  the uid, the worker's included (the container's `pids_limit` bounds it instead);
+  workspaces have their symbolic links replaced by text files before any tool
+  reads them.
 
 ## Alternatives considered
 

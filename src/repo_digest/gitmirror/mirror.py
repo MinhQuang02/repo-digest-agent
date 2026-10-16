@@ -358,6 +358,22 @@ class Mirror:
                 sizes[parts[0]] = int(parts[2])
         return sizes
 
+    async def first_parent_log(self, sha: str, limit: int) -> list[str]:
+        """``YYYY-MM-DD subject`` of the latest first-parent commits up to ``sha``."""
+        out = await self._run(
+            ["log", "--first-parent", f"-n{limit}", "--format=%as %s", _check(_SHA, sha), "--"]
+        )
+        return out.decode(errors="replace").splitlines()
+
+    async def changed_paths(self, sha: str, days: int) -> list[str]:
+        """Paths changed by first-parent commits of the last ``days`` (trees only, no blobs)."""
+        out = await self._run(
+            ["log", "--first-parent", f"--since={days}.days", "--name-only", "--format=",
+             _check(_SHA, sha), "--"],
+            time_limit=300,
+        )  # fmt: skip
+        return [line for line in _decode(out).splitlines() if line]
+
     async def remote_tags(self) -> dict[str, tuple[str, str]]:
         """``git ls-remote --tags``: name -> (object SHA, peeled commit SHA)."""
         out = await self._run(["ls-remote", "--tags", "origin"], time_limit=120)

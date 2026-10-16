@@ -77,11 +77,38 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       DATA_DIR: /data
+      SANDBOX_SOCKET: /run/sandbox/sandbox.sock
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       LOG_FORMAT: json
     volumes:
       - ${DATA_ROOT:-/srv/repo-digest}/data:/data
+      - sandbox-socket:/run/sandbox
     depends_on:
       migrate: {condition: service_completed_successfully}
+      sandbox: {condition: service_started}
     stop_grace_period: 90s
     mem_limit: 1536m
+
+  # Read-only code tools for the agents (ADR 0004): no network, no credentials, no
+  # writes; it sees only the workspaces (snapshots), read-only.
+  sandbox:
+    <<: *app
+    command: ["python", "-m", "repo_digest.sandbox"]
+    environment:
+      SANDBOX_SOCKET: /run/sandbox/sandbox.sock
+      SANDBOX_WORKSPACES: /workspaces
+      LOG_FORMAT: json
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:size=64m"]
+    pids_limit: 256
+    cpus: 1.0
+    mem_limit: 768m
+    volumes:
+      - ${DATA_ROOT:-/srv/repo-digest}/data/workspaces:/workspaces:ro
+      - sandbox-socket:/run/sandbox
+
+volumes:
+  sandbox-socket: {}

@@ -1,20 +1,24 @@
 """Job handlers.
 
 - import: records ``base_sha``, clones the mirror, takes the tag and release
-  baselines, then activates the subscription in one transaction (checkpoint #0 +
-  state + ``next_run_at``); building the guide arrives in P3;
+  baselines, builds the project guide at ``base_sha`` in staging (resumable), then
+  activates the subscription in one transaction (guide pointer + checkpoint #0 +
+  state + ``next_run_at``);
 - sync: checks that the repository and the chat are still reachable (pausing and
   resuming the subscription), then runs the LLM-free collection
   (``tracking.collect.sync_repository``);
 - digest: until phase P4, a dry run: collection from the checkpoint to HEAD with
   every cross-check, stored in the run; nothing is sent to the chat and nothing
   is acknowledged. Problems go to the admin channel;
-- rebaseline: placeholder until P3.
+- rebaseline: builds a new guide at the checkpoint SHA in staging (ADR 0009) and
+  swaps it in with one transaction.
 
 A handler raising an exception fails the attempt; the worker retries the job and
 calls ``on_final_failure`` once no attempts are left.
 """
 
+import asyncio
+import shutil
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -22,16 +26,23 @@ from pathlib import Path
 from typing import Any
 
 import structlog
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from repo_digest.agent.models import build_model
 from repo_digest.config import WorkerConfig
 from repo_digest.github.client import GitHubClient, Repository, RepositoryNotFoundError
 from repo_digest.gitmirror.mirror import GitLimits, Mirror
+from repo_digest.guide.builder import GuideRequest, GuideResult, ModelFactory, build_guide
+from repo_digest.guide.store import write_version
+from repo_digest.sandbox.client import SandboxClient
 from repo_digest.scheduler.cron import Schedule
 from repo_digest.storage.models import (
     Checkpoint,
+    GuideVersion,
     Job,
     JobKind,
+    Release,
     RunResult,
     Subscription,
     SubscriptionStatus,
@@ -77,9 +88,15 @@ class Services:
     git_limits: GitLimits = field(default_factory=GitLimits)
     git_url: Callable[[str, str], str] = github_git_url
     git_protocols: str = "https"
+    sandbox: SandboxClient | None = None
+    workspaces_dir: Path = Path("data/workspaces")
+    models: ModelFactory | None = None  # tests inject scripted models
 
     def subscription_dir(self, subscription_id: int) -> Path:
         return self.data_dir / "subscriptions" / str(subscription_id)
+
+    def model_factory(self) -> ModelFactory:
+        return self.models or (lambda kind: build_model(kind, self.config))
 
     def repo_context(self, sub: Subscription) -> RepoContext:
         mirror = Mirror(
@@ -121,7 +138,7 @@ async def handle(services: Services, job: Job) -> Outcome:
         case JobKind.DIGEST:
             return await run_digest(services, job)
         case JobKind.REBASELINE:
-            return await run_placeholder(services, job, "guide rebuild arrives in phase P3")
+            return await run_rebaseline(services, job)
         case _:
             raise ValueError(f"unknown job kind {job.kind!r}")
 
@@ -140,7 +157,7 @@ async def on_final_failure(services: Services, job: Job, error: str) -> None:
         repo, chat_id, thread_id = _repo_name(sub), sub.chat_id, sub.thread_id
     await services.admin.notify(messages.admin_import_failed(job.subscription_id, repo, error))
     await _notify_chat(
-        services, job.subscription_id, chat_id, thread_id, messages.import_failed(repo, error)
+        services, job.subscription_id, chat_id, thread_id, messages.import_failed(repo, error[:300])
     )
 
 
@@ -164,8 +181,8 @@ async def run_import(services: Services, job: Job) -> Outcome:
             _apply_repository(sub, repo)
             sub.base_sha, sub.base_observed_at = head, observed_at
 
-    # 2. Mirror pinned at the base, and the tag and release baselines. Phase P3 builds
-    #    the project guide in staging here.
+    # 2. Mirror pinned at the base, the tag and release baselines, then the project
+    #    guide at base_sha, built in staging so a retry reuses everything already done.
     async with services.sessions() as session:
         sub = await session.get(Subscription, job.subscription_id)
         if sub is None or sub.status != SubscriptionStatus.IMPORTING:
@@ -174,12 +191,17 @@ async def run_import(services: Services, job: Job) -> Outcome:
         assert sub.base_observed_at is not None  # noqa: S101
         ctx = services.repo_context(sub)
         base = Position(sub.base_sha, sub.base_observed_at, 0)
-        base_observed_at = sub.base_observed_at
+        base_observed_at, import_model = sub.base_observed_at, sub.import_model
     cloned = await ensure_mirror(ctx, base)
     await sync_tags(ctx, now=services.clock())
     await sync_releases(ctx, now=services.clock(), base_observed_at=base_observed_at)
+    guide, staging = await _build_guide(services, ctx, base.sha, import_model, "import")
+    path = await write_version(
+        services.subscription_dir(ctx.subscription_id), base.sha, guide.markdown
+    )
 
-    # 3. Activation, in one transaction: checkpoint #0 = base_sha, state, next_run_at.
+    # 3. Activation, in one transaction: guide pointer, checkpoint #0 = base_sha, state,
+    #    next_run_at.
     async with services.sessions() as session, session.begin():
         sub = await session.get(Subscription, job.subscription_id, with_for_update=True)
         if sub is None or sub.status != SubscriptionStatus.IMPORTING:
@@ -192,6 +214,10 @@ async def run_import(services: Services, job: Job) -> Outcome:
                 subscription_id=sub.id, seq=0, sha=sub.base_sha, observed_at=sub.base_observed_at
             )
         )
+        version = _guide_version(sub.id, sub.base_sha, path, guide, "import")
+        session.add(version)
+        await session.flush()
+        sub.guide_version_id, sub.guide_sha = version.id, sub.base_sha
         sub.status = SubscriptionStatus.ACTIVE
         sub.status_reason = None
         sub.next_run_at = schedule.next_after(services.clock())
@@ -203,6 +229,7 @@ async def run_import(services: Services, job: Job) -> Outcome:
             sub.thread_id,
         )
     log.info("import.activated", subscription_id=job.subscription_id, base_sha=base_sha)
+    await asyncio.to_thread(shutil.rmtree, staging, True)
     await _notify_chat(
         services,
         job.subscription_id,
@@ -210,7 +237,102 @@ async def run_import(services: Services, job: Job) -> Outcome:
         thread_id,
         messages.import_ready(repo_name, first_digest_at, timezone),
     )
-    return Outcome(RunResult.OK, {"base_sha": base_sha, "cloned": cloned})
+    return Outcome(
+        RunResult.OK,
+        {"base_sha": base_sha, "cloned": cloned, "guide": guide.summary(), "guide_path": path},
+    )
+
+
+async def run_rebaseline(services: Services, job: Job) -> Outcome:
+    """A new guide at the checkpoint SHA, swapped in with one transaction (ADR 0009)."""
+    async with services.sessions() as session:
+        sub = await session.get(Subscription, job.subscription_id)
+        if sub is None or sub.status not in (SubscriptionStatus.ACTIVE, SubscriptionStatus.PAUSED):
+            return skipped("subscription is neither active nor paused")
+        ctx = services.repo_context(sub)
+        model = str(job.payload.get("model") or sub.import_model)
+        repo_name = _repo_name(sub)
+    checkpoint = await latest_checkpoint(ctx)
+    await ensure_mirror(ctx, checkpoint)
+    guide, staging = await _build_guide(services, ctx, checkpoint.sha, model, "rebaseline")
+    path = await write_version(
+        services.subscription_dir(ctx.subscription_id), checkpoint.sha, guide.markdown
+    )
+    async with services.sessions() as session, session.begin():
+        sub = await session.get(Subscription, job.subscription_id, with_for_update=True)
+        if sub is None:
+            return skipped("subscription deleted")
+        version = _guide_version(sub.id, checkpoint.sha, path, guide, "rebaseline")
+        session.add(version)
+        await session.flush()
+        sub.guide_version_id, sub.guide_sha = version.id, checkpoint.sha
+    await asyncio.to_thread(shutil.rmtree, staging, True)
+    await services.admin.notify(
+        messages.admin_note(
+            f"#{job.subscription_id} {repo_name}: guide mới tại {checkpoint.sha[:12]} "
+            f"({guide.tokens} token, {guide.model_label}, {round(guide.seconds)} s)"
+        )
+    )
+    return Outcome(
+        RunResult.OK, {"sha": checkpoint.sha, "guide": guide.summary(), "guide_path": path}
+    )
+
+
+async def _build_guide(
+    services: Services, ctx: RepoContext, sha: str, model: str, kind: str
+) -> tuple[GuideResult, Path]:
+    if services.sandbox is None:
+        raise RuntimeError("the sandbox service is not configured")
+    async with services.sessions() as session:
+        releases = [
+            f"{tag} ({published:%Y-%m-%d})" if published else tag
+            for tag, published in await session.execute(
+                select(Release.tag_name, Release.published_at)
+                .where(Release.subscription_id == ctx.subscription_id, Release.deleted_at.is_(None))
+                .order_by(Release.published_at.desc().nulls_last())
+                .limit(20)
+            )
+        ]
+    staging = services.subscription_dir(ctx.subscription_id) / "staging" / f"{kind}-{sha[:12]}"
+    request = GuideRequest(
+        repo=ctx.full_name,
+        sha=sha,
+        model=model,
+        staging=staging,
+        workspace=services.workspaces_dir / f"{ctx.subscription_id}-{kind}-{sha[:12]}",
+        mirror=ctx.mirror,
+        releases=releases,
+    )
+    guide = await build_guide(
+        request,
+        sandbox=services.sandbox,
+        models=services.model_factory(),
+        config=services.config,
+        clock=services.clock,
+    )
+    log.info(
+        "guide.built",
+        subscription_id=ctx.subscription_id,
+        kind=kind,
+        sha=sha,
+        tokens=guide.tokens,
+        seconds=round(guide.seconds),
+    )
+    return guide, staging
+
+
+def _guide_version(
+    subscription_id: int, sha: str, path: str, guide: GuideResult, kind: str
+) -> GuideVersion:
+    return GuideVersion(
+        subscription_id=subscription_id,
+        sha=sha,
+        path=path,
+        model=guide.model_label,
+        kind=kind,
+        tokens=guide.tokens,
+        details=guide.summary(),
+    )
 
 
 async def run_sync(services: Services, job: Job) -> Outcome:
@@ -307,14 +429,6 @@ async def _position_of(ctx: RepoContext, sha: str) -> Position:
         await ctx.mirror.fetch(sha, "refs/digest/start")
     info = (await ctx.mirror.commits([sha]))[sha]
     return Position(sha, info.committed_at)
-
-
-async def run_placeholder(services: Services, job: Job, note: str) -> Outcome:
-    async with services.sessions() as session:
-        sub = await session.get(Subscription, job.subscription_id)
-        if sub is None or sub.status != SubscriptionStatus.ACTIVE:
-            return skipped("subscription is not active")
-    return Outcome(RunResult.SKIPPED, {"note": note, "payload": job.payload})
 
 
 async def pause(services: Services, subscription_id: int, reason: str) -> None:

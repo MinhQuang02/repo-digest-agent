@@ -24,6 +24,7 @@ from repo_digest.github.client import GitHubClient
 from repo_digest.gitmirror.mirror import GitLimits
 from repo_digest.jobs.handlers import Outcome, Services, handle, on_final_failure
 from repo_digest.logs import configure_logging
+from repo_digest.sandbox.client import SandboxClient
 from repo_digest.scheduler import queue
 from repo_digest.scheduler.cron import Schedule
 from repo_digest.scheduler.planner import plan_digests, plan_syncs
@@ -106,7 +107,9 @@ class Worker:
         root = self.services.data_dir / "subscriptions"
         async with self.services.sessions() as session:
             ids = {str(i) for i in await session.scalars(select(Subscription.id))}
-        orphans, removed = await asyncio.to_thread(_sweep, root, ids, self.orphans)
+        orphans, removed = await asyncio.to_thread(
+            _sweep, root, ids, self.orphans, self.services.workspaces_dir
+        )
         self.orphans = orphans
         if removed:
             log.info("worker.data_dirs_removed", paths=removed)
@@ -209,6 +212,8 @@ async def _serve() -> None:
         config=config,
         data_dir=settings.data_dir,
         git_limits=GitLimits(config.max_concurrent_clones, config.max_concurrent_fetches),
+        sandbox=SandboxClient(settings.sandbox_socket),
+        workspaces_dir=settings.data_dir / "workspaces",
     )
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -222,10 +227,18 @@ async def _serve() -> None:
         await engine.dispose()
 
 
-def _sweep(root: Path, ids: set[str], previous: set[Path]) -> tuple[set[Path], list[str]]:
-    if not root.is_dir():
-        return set(), []
+def _sweep(
+    root: Path, ids: set[str], previous: set[Path], workspaces: Path
+) -> tuple[set[Path], list[str]]:
     removed = []
+    # Workspaces left by a crash; a live one belongs to a run far shorter than this.
+    if workspaces.is_dir():
+        for workspace in workspaces.iterdir():
+            if time.time() - workspace.stat().st_mtime > 12 * 3600:
+                shutil.rmtree(workspace, ignore_errors=True)
+                removed.append(str(workspace))
+    if not root.is_dir():
+        return set(), removed
     orphans = {path for path in root.iterdir() if path.is_dir() and path.name not in ids}
     for path in orphans & previous:
         shutil.rmtree(path, ignore_errors=True)
