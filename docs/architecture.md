@@ -639,9 +639,9 @@ markers.
 Added to a group: the group is recorded (`chats`) and a welcome is posted (never for a
 stale event). Removed: recorded; the worker's hourly probe pauses the group's
 subscriptions as before. Privacy mode decides which messages Telegram delivers: in
-privacy mode, commands and replies to the bot always arrive; whether plain @mentions
-do is checked live, and the fix is the operator's (BotFather `/setprivacy` off and
-re-adding the bot, or making the bot an admin).
+privacy mode, commands and replies to the bot arrive but plain @mentions do not when
+the bot is a member (checked live), so the operator turns it off (BotFather
+`/setprivacy`, then re-adds the bot) or makes the bot an admin.
 
 ### 13.6 Commands
 

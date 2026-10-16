@@ -162,10 +162,12 @@ Required: `GITHUB_TOKEN` (fine-grained, public repositories read-only),
   minute addressed messages are dropped unanswered; digests are untouched.
 - **Chat-only deploys** leave the worker running (migrations must stay compatible
   with it): `DEPLOY_SERVICES="migrate chat" make deploy`.
-- **Privacy mode.** With BotFather privacy mode on, Telegram always delivers
-  commands and replies to the bot; if plain @mentions do not arrive, disable it
-  (`/setprivacy` → Disable, then remove and re-add the bot in each group) or make the
-  bot an admin of the group.
+- **Privacy mode.** With BotFather privacy mode on, Telegram delivers commands and
+  replies to the bot but not plain @mentions (checked 2026-10-16). Disable it
+  (`/setprivacy` → Disable, then remove and re-add the bot in each group; `getMe`
+  then reports `can_read_all_group_messages: true`) or make the bot an admin of the
+  group. Re-add outside digest times: a sync that runs while the bot is out pauses
+  the group's subscriptions until the next one.
 - Questions and their statistics are in `chat_questions` (readable as
   `repo_digest_readonly`); messages are not readable by that role.
 

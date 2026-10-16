@@ -30,9 +30,10 @@ Telegram could call.
   a command for it, or a reply to one of its messages, in a group or supergroup.
   Everything else (other messages, private chats, channel posts, edits) is dropped
   on arrival and never stored. Privacy mode is on for `@repo_digest_bot`; Telegram
-  guarantees commands and replies to the bot in that mode, and the live check of
-  plain @mentions decides whether the operator must disable it (BotFather
-  `/setprivacy`, then re-add the bot) or make the bot an admin.
+  delivers commands and replies to the bot in that mode, but the live check
+  (2026-10-16) showed that plain @mentions do not reach a bot that is a plain
+  member, so the operator disables it (BotFather `/setprivacy`, then re-adds the
+  bot) or makes the bot an admin.
 - **Questions** go to a FIFO queue per group (a cap answers "busy",
   `CHAT_MAX_QUEUED_PER_CHAT`), at most `CHAT_CONCURRENCY` at once across groups. The
   asker gets an immediate placeholder reply that shows the current activity; the
