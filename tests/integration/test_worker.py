@@ -1,6 +1,7 @@
 import asyncio
 from datetime import timedelta
 
+import pytest
 import respx
 from sqlalchemy import select
 
@@ -194,3 +195,25 @@ async def test_cron_ticks_during_an_import_are_skipped(
     assert active.status == SubscriptionStatus.ACTIVE
     # The first digest is tomorrow's 08:00: the tick that fell inside the import is skipped.
     assert active.next_run_at == clock.now.replace(day=16, hour=1, minute=0)
+
+
+async def test_a_failed_lease_renewal_keeps_renewing(
+    services: Services, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = 0
+
+    async def flaky_renew(*args: object) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ConnectionError("database restarted")
+
+    monkeypatch.setattr(queue, "renew_lease", flaky_renew)
+    worker = Worker(services, "test-worker")
+    worker.lease = timedelta(seconds=0.03)
+
+    renewal = asyncio.create_task(worker._renew_lease(1))
+    await asyncio.sleep(0.2)
+    renewal.cancel()
+
+    assert calls >= 3  # the first failure did not stop the renewals

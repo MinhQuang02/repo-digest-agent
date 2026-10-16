@@ -47,6 +47,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     recent changes rewritten every time plus at most two other sections, a
     10,000-token response cap and a 10-minute limit, a new guide version (ADR 0009).
   - Rejected agent outputs are logged with their problems (`agent.output_rejected`).
+  - From the third attempt, groups whose analysis keeps failing are only counted
+    and a failing composition falls back to the analyses' summaries; both are
+    stated in the digest and reported to the admin channel.
+  - Tags and releases are reported in the window that ends when HEAD was read, so
+    one first seen during a digest's own sync is not reported twice.
+  - One guide update when a new run first finishes an earlier digest.
+  - At most eight links per digest line and a capped limitations line.
+  - A failed lease renewal no longer stops the renewals of a running job.
   - Digest retries the same day (15 min to 4 h) until an hour before the next run;
     `digests`, `group_analyses` and `deliveries` tables.
 - Phase P3 (import and guide):

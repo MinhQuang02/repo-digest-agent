@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from repo_digest.digest.analysis import GroupAnalysisResult, check_analysis
-from repo_digest.digest.compose import DigestDraft, DigestEntry, check_coverage
+from repo_digest.digest.compose import DigestDraft, DigestEntry, check_coverage, fallback_draft
 from repo_digest.digest.groups import ChangeGroup
 from repo_digest.guide.sections import SECTIONS, assemble
 from repo_digest.guide.update import GuideUpdate, SectionUpdate, check_update, parse_guide
@@ -65,3 +65,25 @@ def test_guide_round_trip_and_update_checks(tmp_path: Path) -> None:
         for name in ("recent_changes", "overview", "architecture", "hot_spots")
     ])  # fmt: skip
     assert any("at most 2 sections" in p for p in check_update(too_many, tmp_path))
+
+
+def test_fallback_draft_keeps_notable_groups_with_their_summaries() -> None:
+    def analysis(importance: str, category: str, breaking: bool = False) -> dict[str, object]:
+        return {"importance": importance, "category": category, "breaking": breaking,
+                "summary": f"{importance} {category}"}  # fmt: skip
+
+    fallback = fallback_draft({
+        "pr-1": analysis("medium", "fix"),
+        "pr-2": analysis("high", "refactor"),
+        "pr-3": analysis("medium", "performance"),
+        "pr-4": analysis("low", "feature"),
+        "pr-5": analysis("medium", "other", breaking=True),
+        "pr-6": analysis("medium", "feature") | {"summary": "x" * 400},
+    })  # fmt: skip
+
+    assert [(e.section, e.groups) for e in fallback.entries] == [
+        ("feature", ["pr-2"]), ("fix", ["pr-1"]), ("breaking", ["pr-5"]), ("feature", ["pr-6"]),
+    ]  # fmt: skip
+    assert fallback.rest == ["pr-3", "pr-4"]
+    assert len(fallback.entries[-1].text) == 300
+    assert check_coverage(fallback, [f"pr-{i}" for i in range(1, 7)]) == []

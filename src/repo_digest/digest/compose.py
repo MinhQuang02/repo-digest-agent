@@ -83,6 +83,35 @@ def check_coverage(draft: DigestDraft, keys: Sequence[str]) -> list[str]:
     return problems
 
 
+def fallback_draft(analyses: dict[str, dict[str, Any]]) -> DigestDraft:
+    """Lines taken straight from the analyses, for when composition keeps failing.
+
+    High-importance groups, and medium ones that are breaking, API, security,
+    feature or fix changes, get one line each with the analysis summary.
+    """
+    ranked = sorted(analyses.items(), key=lambda item: item[1]["importance"] != "high")
+    entries, rest = [], []
+    for key, a in ranked:
+        category = a["category"]
+        notable = a["importance"] == "high" or (
+            a["importance"] == "medium"
+            and (a["breaking"] or category in ("breaking", "security", "api", "feature", "fix"))
+        )
+        if not notable:
+            rest.append(key)
+            continue
+        section: Literal["breaking", "feature", "fix"] = (
+            "breaking"
+            if a["breaking"] or category in ("breaking", "security", "api")
+            else "fix"
+            if category == "fix"
+            else "feature"
+        )
+        text = a["summary"] if len(a["summary"]) <= 300 else a["summary"][:299] + "…"
+        entries.append(DigestEntry(section=section, groups=[key], text=text))
+    return DigestDraft(entries=entries, rest=rest, rest_hint="")
+
+
 async def compose(
     model: Model,
     settings: ModelSettings,

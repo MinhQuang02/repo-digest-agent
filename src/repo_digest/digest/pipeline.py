@@ -8,7 +8,10 @@
    attempt fails and is retried; from the N-th attempt the chat is told the
    digest is delayed and the admin channel gets the details.
 4. Map: every group that passed the prefilter is analysed (stored as it finishes).
-   Reduce: the digest's lines are composed and checked for coverage.
+   Reduce: the digest's lines are composed and checked for coverage. A group whose
+   analysis keeps failing is only counted, and composition that keeps failing
+   falls back to the analyses' own summaries, both said in the digest: a bad group
+   or a bad day of the model must not hold back every later digest too.
 5. The messages are rendered and stored, then sent one by one (each message_id is
    stored at once), then the checkpoint advances to ``pending`` in the same
    transaction that marks the digest acknowledged.
@@ -29,7 +32,7 @@ from sqlalchemy import func, select, update
 
 from repo_digest.agent.tools import CodeDeps
 from repo_digest.digest.analysis import AnalysisRun, GroupAnalysisResult, analyze_groups
-from repo_digest.digest.compose import DigestDraft, compose
+from repo_digest.digest.compose import DigestDraft, compose, fallback_draft
 from repo_digest.digest.groups import ChangeGroup, load_groups
 from repo_digest.guide.sections import assemble, check_guide
 from repo_digest.guide.store import read_version, write_version
@@ -57,6 +60,10 @@ if TYPE_CHECKING:
     from repo_digest.jobs.handlers import Services
 
 log = structlog.get_logger(__name__)
+
+# From this attempt (45 min after the first) failed analyses and composition are
+# worked around instead of retried.
+FALLBACK_FROM_ATTEMPT = 3
 
 
 class DigestHeldError(RuntimeError):
@@ -99,9 +106,10 @@ async def run_digest(
             details["finished_earlier"] = await _deliver_and_ack(
                 services, info, open_digest, run_id
             )
-            await _update_guide_safely(services, ctx, info, open_digest)
             if open_digest.job_id == job.id:
+                details["guide"] = await _update_guide_safely(services, ctx, info, open_digest)
                 return details
+            # Otherwise the new digest's guide update covers this one's changes too.
         elif open_digest.job_id == job.id:
             digest = open_digest  # a retry of this job: same pending, reuse the analyses
         else:
@@ -111,7 +119,7 @@ async def run_digest(
         digest = await _start(services, ctx, info, job, start)
     workspace = services.workspaces_dir / f"{info.id}-digest-{digest.pending_sha[:12]}"
     try:
-        details |= await _produce(services, ctx, info, digest, workspace)
+        details |= await _produce(services, ctx, info, digest, workspace, job.attempt)
         details["delivery"] = await _deliver_and_ack(services, info, digest, run_id)
         details["guide"] = await _update_guide_safely(services, ctx, info, digest, workspace)
     finally:
@@ -162,7 +170,12 @@ async def _start(
 
 
 async def _produce(
-    services: "Services", ctx: RepoContext, info: SubInfo, digest: Digest, workspace: Path
+    services: "Services",
+    ctx: RepoContext,
+    info: SubInfo,
+    digest: Digest,
+    workspace: Path,
+    attempt: int,
 ) -> dict[str, Any]:
     """Analyses, composition and rendering; returns statistics. Idempotent per digest."""
     if digest.status == DigestStatus.RENDERED:
@@ -173,6 +186,7 @@ async def _produce(
     analyses = await _analyses(services, digest, analysed)
     todo = [g for g in analysed if g.key not in analyses]
     draft = DigestDraft.model_validate(digest.draft) if digest.draft else None
+    notes: list[str] = []
     if todo or (draft is None and analysed):
         model, settings, label = services.model_factory()("glm")
         guide = await _guide_text(services, info)
@@ -196,16 +210,40 @@ async def _produce(
                         )
                     )
 
-            stats["analysis_agents"] = await analyze_groups(run, guide, todo, save)
+            stats["analysis_agents"], failed = await analyze_groups(run, guide, todo, save)
             analyses = await _analyses(services, digest, analysed)
+            if failed:
+                if attempt < FALLBACK_FROM_ATTEMPT and len(failed) > len(analysed) // 4:
+                    count = f"{len(failed)} of {len(analysed)}"
+                    raise RuntimeError(f"analysis failed for {count} groups: {failed[:10]}")
+                labels = [g.links(info.repo)[0].label for g in todo if g.key in failed]
+                notes.append(
+                    f"{len(failed)} thay đổi không phân tích được, chỉ được đếm "
+                    f"({', '.join(labels[:10])})"
+                )
+                await services.admin.notify(
+                    messages.admin_note(f"#{info.id} {info.repo}: không phân tích được {failed}")
+                )
         if draft is None:
             titles = {g.key: (g.pull_request or {}).get("title", "") for g in analysed}
-            draft, stats["compose"] = await compose(
-                model, settings, repo=info.repo, analyses=analyses, titles=titles,
-                context=_context_line(digest),
-            )  # fmt: skip
+            try:
+                draft, stats["compose"] = await compose(
+                    model, settings, repo=info.repo, analyses=analyses, titles=titles,
+                    context=_context_line(digest),
+                )  # fmt: skip
+            except Exception as exc:
+                if attempt < FALLBACK_FROM_ATTEMPT:
+                    raise
+                error = f"{type(exc).__name__}: {str(exc)[:300]}"
+                log.warning("digest.compose_fallback", subscription_id=info.id, error=error)
+                draft = fallback_draft(analyses)
+                notes.append("các dòng lấy thẳng từ phân tích từng thay đổi (bước biên tập lỗi)")
+                await services.admin.notify(
+                    messages.admin_note(f"#{info.id} {info.repo}: soạn bản tin lỗi ({error})")
+                )
     draft = draft or DigestDraft(entries=[], rest=[], rest_hint="")
     view = build_view(info, digest, groups, draft, services.clock())
+    view.limitations += notes
     texts = render(view)
     kind = "empty" if not groups else "notable" if view.items else "quiet"
     async with services.sessions() as session, session.begin():
@@ -237,6 +275,7 @@ def build_view(
                 links.setdefault(link.url, link)
         items.append(Item(entry.section, entry.text, tuple(links.values()), len(entry.groups)))
     prefiltered = [g for g in groups if g.prefilter]
+    shown = {key for entry in draft.entries for key in entry.groups if key in by_key}
     rewrites = []
     if report.get("removed"):
         shas = ", ".join(s[:7] for s in report["removed"][:5])
@@ -269,7 +308,7 @@ def build_view(
         ],
         tag_changes=tag_changes,
         items=items,
-        rest=len(draft.rest) + len(prefiltered),
+        rest=len(groups) - len(shown),  # counted: rest, prefiltered and unanalysed groups
         rest_hint=hint,
         limitations=list(report.get("limitations") or []),
     )

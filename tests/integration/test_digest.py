@@ -19,6 +19,7 @@ from repo_digest.storage.models import (
     JobKind,
     Subscription,
     SubscriptionStatus,
+    TagSnapshot,
 )
 from tests.agents import ScriptedGuideModel
 from tests.integration.conftest import (
@@ -198,7 +199,10 @@ async def test_a_mismatch_holds_the_digest_and_tells_the_chat_on_the_third_attem
 
 
 async def test_a_new_cron_run_finishes_the_earlier_digest_first(
-    services: Services, mock_http: respx.MockRouter, github: FakeGitHub
+    services: Services,
+    mock_http: respx.MockRouter,
+    github: FakeGitHub,
+    guide_model: ScriptedGuideModel,
 ) -> None:
     sub = await imported(services, mock_http)
     feature = github.origin.commit("feat: x (#1)", {"python/x.py": "x = 1\n"})
@@ -220,6 +224,89 @@ async def test_a_new_cron_run_finishes_the_earlier_digest_first(
     assert "#2</a>" in texts[-1] or "1 thay đổi (1 commit)" in texts[-1]  # then the new one
     checkpoints = sorted((c.seq, c.sha) for c in await rows(services, Checkpoint))
     assert [sha for _, sha in checkpoints[-2:]] == [feature, later]
+    # One guide update covers both digests.
+    assert guide_model.requests["guide-update"] == 1
+    assert {v.sha for v in await rows(services, GuideVersion) if v.kind == "update"} == {later}
+
+
+async def test_a_tag_first_seen_after_head_was_read_is_reported_once(
+    services: Services, mock_http: respx.MockRouter, github: FakeGitHub, clock: Clock
+) -> None:
+    sub = await imported(services, mock_http)
+    origin = github.origin
+    first = origin.commit("feat: x (#1)", {"python/x.py": "x = 1\n"})
+    github.pull_request(1, first)
+    origin.git("tag", "v9.9", first)
+    # The digest's own sync sees the tag 30 s after reading HEAD (the test clock is
+    # frozen, so that snapshot is stored directly).
+    async with services.sessions() as session, session.begin():
+        session.add(
+            TagSnapshot(
+                subscription_id=sub.id,
+                taken_at=clock() + timedelta(seconds=30),
+                tags={"v9.9": {"sha": first, "commit": first}},
+                changes={"new": [{"name": "v9.9", "commit": first}], "deleted": [], "moved": []},
+                baseline=False,
+            )
+        )
+    texts = []
+    for number in (2, 3):
+        await handle(services, await new_job(services, sub, JobKind.DIGEST))
+        texts.append(sent_texts(mock_http, CHAT)[-1])
+        clock.advance(timedelta(days=1))
+        sha = origin.commit(f"fix: y{number} (#{number})", {f"python/y{number}.py": "y = 1\n"})
+        github.pull_request(number, sha)
+    await handle(services, await new_job(services, sub, JobKind.DIGEST))
+    texts.append(sent_texts(mock_http, CHAT)[-1])
+
+    assert ["v9.9" in text for text in texts] == [False, True, False]
+
+
+async def test_a_group_that_cannot_be_analysed_is_counted_after_retries(
+    services: Services,
+    mock_http: respx.MockRouter,
+    github: FakeGitHub,
+    guide_model: ScriptedGuideModel,
+) -> None:
+    sub = await imported(services, mock_http)
+    good = github.origin.commit("feat: good (#1)", {"python/good.py": "x = 1\n"})
+    bad = github.origin.commit("feat: bad (#2)", {"python/bad.py": "x = 1\n"})
+    github.pull_request(1, good)
+    github.pull_request(2, bad)
+    guide_model.failing_groups = {"pr-2"}
+
+    with pytest.raises(RuntimeError, match="analysis failed for 1 of 2 groups"):
+        await handle(services, await new_job(services, sub, JobKind.DIGEST, attempt=1))
+    outcome = await handle(services, await new_job(services, sub, JobKind.DIGEST, attempt=3))
+
+    text = sent_texts(mock_http, CHAT)[-1]
+    assert "#1</a>" in text
+    assert "➕ Còn 1 thay đổi khác" in text
+    assert "1 thay đổi không phân tích được, chỉ được đếm (#2)" in text
+    assert outcome.details["delivery"]["sha"] == bad
+    assert any("không phân tích được" in t for t in sent_texts(mock_http, ADMIN_CHAT))
+
+
+async def test_composition_falls_back_to_the_analyses_after_retries(
+    services: Services,
+    mock_http: respx.MockRouter,
+    github: FakeGitHub,
+    guide_model: ScriptedGuideModel,
+) -> None:
+    sub = await imported(services, mock_http)
+    feature = github.origin.commit("feat: x (#1)", {"python/x.py": "x = 1\n"})
+    github.pull_request(1, feature)
+    guide_model.compose_fails = True
+
+    with pytest.raises(Exception):  # noqa: B017, PT011 - the model keeps failing
+        await handle(services, await new_job(services, sub, JobKind.DIGEST, attempt=2))
+    await handle(services, await new_job(services, sub, JobKind.DIGEST, attempt=3))
+
+    text = sent_texts(mock_http, CHAT)[-1]
+    assert "✨ <b>Tính năng mới</b>\n• Thêm một tính năng mới cho ứng dụng demo." in text
+    assert "bước biên tập lỗi" in text
+    [digest] = [d for d in await rows(services, Digest) if d.status == DigestStatus.ACKED]
+    assert digest.pending_sha == feature
 
 
 async def test_digest_retries_stop_an_hour_before_the_next_run(
@@ -240,3 +327,39 @@ async def test_digest_retries_stop_an_hour_before_the_next_run(
     job.attempt = 4  # the next delay (2 h) would end less than an hour before the next run
     async with services.sessions() as session, session.begin():
         assert not await queue.fail(session, job, "boom", clock())
+
+
+async def test_two_days_with_a_force_push_that_drops_a_reported_commit(
+    services: Services,
+    mock_http: respx.MockRouter,
+    github: FakeGitHub,
+    guide_model: ScriptedGuideModel,
+    clock: Clock,
+) -> None:
+    sub = await imported(services, mock_http)
+    origin = github.origin
+    base = origin.head()
+    reported = origin.commit("feat: risky (#1)", {"python/risky.py": "x = 1\n"})
+    github.pull_request(1, reported)
+    await handle(services, await new_job(services, sub, JobKind.DIGEST))
+    assert "#1</a>" in sent_texts(mock_http, CHAT)[-1]
+
+    # Day 2: the branch is force-pushed back to the base, then a fix lands.
+    clock.advance(timedelta(hours=20))
+    origin.git("reset", "--hard", base)
+    fixed = origin.commit("fix: safer (#2)", {"python/safe.py": "x = 2\n"})
+    github.pull_request(2, fixed)
+    github.event(reported, fixed, clock() - timedelta(hours=1), kind="force_push")
+    clock.advance(timedelta(hours=4))
+    outcome = await handle(services, await new_job(services, sub, JobKind.DIGEST))
+
+    text = sent_texts(mock_http, CHAT)[-1]
+    assert "⚠️ <b>Lịch sử nhánh main bị viết lại</b>" in text
+    assert f"1 commit đã báo trước đây bị loại khỏi nhánh ({reported[:7]})" in text
+    assert "#2</a>" in text
+    digest = next(d for d in await rows(services, Digest) if d.pending_sha == fixed)
+    assert digest.report["verdict"] == "ok"  # GitHub agrees: 1 ahead, 1 behind
+    assert digest.report["checks"]["commit_count"]["status"] == "diverged"
+    assert outcome.details["guide"]["changes"][0]["section"] == "recent_changes"
+    checkpoints = sorted((c.seq, c.sha) for c in await rows(services, Checkpoint))
+    assert [sha for _, sha in checkpoints] == [base, reported, fixed]

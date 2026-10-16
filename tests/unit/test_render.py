@@ -88,3 +88,19 @@ def test_long_digests_split_on_items_and_fold_into_three_messages() -> None:
     for message in messages:  # no item line was cut in half
         assert all(line.startswith(("•", "📰", "💥", "✨", "🐛", "➕", "4")) or not line
                    for line in message.splitlines())  # fmt: skip
+
+
+def test_lines_stay_short_enough_to_keep_their_markup_whole() -> None:
+    links = tuple(Link(f"#{n}", f"{PR}{n}") for n in range(60))
+    [message] = render(
+        view(
+            items=[Item("feature", "Cập nhật docs cho 60 model", links, groups=60)],
+            limitations=["giới hạn rất dài " * 40] * 10,
+        )
+    )
+
+    item = next(line for line in message.splitlines() if line.startswith("• "))
+    assert item.count("<a ") == 8
+    assert item.endswith(f'<a href="{PR}7">#7</a> +52)')
+    assert len(message) < MAX_MESSAGE
+    assert message.endswith("…")

@@ -14,6 +14,10 @@ from repo_digest.telegram.client import escape_html
 MAX_MESSAGE = 4096
 MAX_MESSAGES = 3
 MAX_TAGS_SHOWN = 20
+# Keep every line far below a message: a line cut in the middle of its markup
+# would make Telegram refuse the whole message.
+MAX_LINKS_PER_ITEM = 8
+MAX_LIMITATIONS_CHARS = 1500
 SECTIONS = (
     ("breaking", "💥", "Breaking / bảo mật / API"),
     ("feature", "✨", "Tính năng mới"),
@@ -115,12 +119,16 @@ def _blocks(view: DigestView) -> list[list[str]]:
         blocks.append([f"➕ Còn {view.rest} thay đổi khác{hint}{link}"])
     if view.limitations:
         text = "; ".join(view.limitations)
+        if len(text) > MAX_LIMITATIONS_CHARS:
+            text = text[: MAX_LIMITATIONS_CHARS - 1] + "…"
         blocks.append([f"ℹ️ Giới hạn của lần review này: {escape_html(text)}"])
     return blocks
 
 
 def _item(item: Item) -> str:
-    links = ", ".join(_link(link) for link in item.links)
+    links = ", ".join(_link(link) for link in item.links[:MAX_LINKS_PER_ITEM])
+    if len(item.links) > MAX_LINKS_PER_ITEM:
+        links += f" +{len(item.links) - MAX_LINKS_PER_ITEM}"
     return f"• {escape_html(item.text.strip())}" + (f" ({links})" if links else "")
 
 

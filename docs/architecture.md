@@ -485,7 +485,10 @@ message type.
    at HEAD; a small tool budget). Results are stored in `group_analyses` as they
    finish; unchanged groups reuse an earlier digest's analysis.
 5. Reduce: one agent writes the lines; the harness checks that every analysed
-   group appears exactly once (in a line or among the counted ones).
+   group appears exactly once (in a line or among the counted ones). From the
+   third attempt, a group whose analysis keeps failing is only counted and a
+   failing composition falls back to the analyses' own summaries; the digest says
+   so in its limitations line, so one bad group cannot block every later digest.
 6. Messages are stored in `deliveries`, sent one by one, then the checkpoint
    advances in the same transaction that marks the digest acknowledged.
 7. Guide update with the analyses acknowledged since the current guide version:

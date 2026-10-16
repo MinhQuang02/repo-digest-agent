@@ -166,10 +166,15 @@ class Worker:
             await on_final_failure(self.services, job, error)
 
     async def _renew_lease(self, job_id: int) -> None:
+        # A failed renewal must not end the loop: the lease would expire and the job
+        # would be claimed again while it is still running.
         while True:
             await asyncio.sleep(self.lease.total_seconds() / 3)
-            async with self.services.sessions() as session, session.begin():
-                await queue.renew_lease(session, job_id, self.worker_id, self.services.clock())
+            try:
+                async with self.services.sessions() as session, session.begin():
+                    await queue.renew_lease(session, job_id, self.worker_id, self.services.clock())
+            except Exception:
+                log.exception("worker.lease_renewal_failed", job_id=job_id)
 
     async def send_heartbeat(self, now: datetime) -> None:
         since = now - timedelta(days=1)

@@ -38,6 +38,10 @@ Category = Literal[
 ]  # fmt: skip
 
 
+class AnalysisFailedError(RuntimeError):
+    """Every attempt to analyse a group failed."""
+
+
 class GroupAnalysisResult(BaseModel):
     """The analysis of one change group."""
 
@@ -164,19 +168,30 @@ async def analyze_groups(
     guide: str,
     groups: Sequence[ChangeGroup],
     save: Callable[[ChangeGroup, GroupAnalysisResult], Any],
-) -> dict[str, dict[str, Any]]:
-    """Analyse ``groups`` in parallel (bounded); ``save`` stores each result at once."""
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Analyse ``groups`` in parallel (bounded); ``save`` stores each result at once.
+
+    Returns the agents' statistics and the keys of the groups whose analysis failed
+    every attempt: one bad group must not stop the others (the caller decides
+    whether the digest goes on without it).
+    """
     slots = asyncio.Semaphore(run.config.analysis_concurrency)
     stats: dict[str, dict[str, Any]] = {}
+    failed: list[str] = []
 
     async def one(group: ChangeGroup) -> None:
         async with slots:
-            result, agent_stats = await analyze_group(run, guide, group)
+            try:
+                result, agent_stats = await analyze_group(run, guide, group)
+            except AnalysisFailedError as exc:
+                failed.append(group.key)
+                stats[group.key] = {"error": str(exc)[:300]}
+                return
             await save(group, result)
             stats[group.key] = agent_stats
 
     await asyncio.gather(*(one(group) for group in groups))
-    return stats
+    return stats, failed
 
 
 async def analyze_group(
@@ -231,4 +246,4 @@ async def analyze_group(
             log.warning("analysis.failed", group=group.key, attempt=attempt, error=last_error)
             continue
         return result.output, {"attempts": attempt, **deps.stats.as_dict()}
-    raise RuntimeError(f"analysis of {group.key} failed: {last_error}")
+    raise AnalysisFailedError(f"analysis of {group.key} failed: {last_error}")

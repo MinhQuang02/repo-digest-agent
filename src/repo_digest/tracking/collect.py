@@ -215,7 +215,7 @@ async def collect(ctx: RepoContext, *, start: Position | None = None) -> dict[st
     checks = await _cross_checks(
         ctx, position, head, added, removed, events, diffs, facts, uncovered, duplicates, sync
     )
-    tags, releases = await _refs_since(ctx, position.observed_at)
+    tags, releases = await _refs_between(ctx, position.observed_at, head_observed_at)
     verdict = (
         "hold"
         if checks["commit_count"]["mismatch"] or uncovered or duplicates
@@ -402,7 +402,15 @@ async def _events(ctx: RepoContext, since: datetime, until: datetime) -> list[Ac
         )
 
 
-async def _refs_since(ctx: RepoContext, since: datetime) -> tuple[dict[str, Any], list[str]]:
+async def _refs_between(
+    ctx: RepoContext, since: datetime, until: datetime
+) -> tuple[dict[str, Any], list[str]]:
+    """Tag changes and releases first seen in (since, until].
+
+    The window ends when HEAD was read, like the commits: the checkpoint's
+    ``observed_at`` is that time, so a tag first seen later in the same sync falls
+    in the next digest's window instead of in both.
+    """
     async with ctx.sessions() as session:
         snapshots = list(
             await session.scalars(
@@ -410,6 +418,7 @@ async def _refs_since(ctx: RepoContext, since: datetime) -> tuple[dict[str, Any]
                 .where(
                     TagSnapshot.subscription_id == ctx.subscription_id,
                     TagSnapshot.taken_at > since,
+                    TagSnapshot.taken_at <= until,
                     TagSnapshot.baseline.is_(False),
                 )
                 .order_by(TagSnapshot.taken_at)
@@ -420,6 +429,7 @@ async def _refs_since(ctx: RepoContext, since: datetime) -> tuple[dict[str, Any]
                 select(Release.tag_name).where(
                     Release.subscription_id == ctx.subscription_id,
                     Release.first_seen_at > since,
+                    Release.first_seen_at <= until,
                     Release.baseline.is_(False),
                     Release.deleted_at.is_(None),
                 )

@@ -39,6 +39,8 @@ class ScriptedGuideModel:
         self.gate: asyncio.Event | None = None  # when set, every request waits for it
         self.update_delay = 0.0  # seconds each guide-update request takes
         self.update_settings: list[dict[str, object]] = []
+        self.failing_groups: set[str] = set()  # group keys whose analysis always fails
+        self.compose_fails = False
 
     def factory(self) -> Callable[[str], tuple[Model, ModelSettings, str]]:
         return lambda kind: (FunctionModel(stream_function=self.stream), {}, f"scripted {kind}")
@@ -49,6 +51,8 @@ class ScriptedGuideModel:
         prompt = _prompt(messages)
         if info.output_tools and "<change_group>" in prompt:
             self.requests["analysis"] += 1
+            if any(f"`{key}`" in prompt for key in self.failing_groups):
+                raise RuntimeError("scripted analysis failure")
             files = re.findall(r"^- (\S+?)(?: \(from \S+\))? \[", prompt, re.MULTILINE)
             category = "tests" if all(".github/" in f or "test" in f for f in files) else "feature"
             yield _final(info, {
@@ -69,6 +73,8 @@ class ScriptedGuideModel:
             return
         if info.output_tools and "<analyses>" in prompt:
             self.requests["compose"] += 1
+            if self.compose_fails:
+                raise RuntimeError("scripted compose failure")
             rows = json.loads(prompt.split("<analyses>")[1].split("</analyses>")[0])
             notable = [r["key"] for r in rows if r["importance"] != "low"]
             yield _final(info, {
