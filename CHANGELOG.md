@@ -44,12 +44,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Telegram rendering: emoji sections in priority order, links limited to the
     repository, splitting on item boundaries, at most three messages.
   - Guide update after each acknowledged digest: validated replacement sections,
-    recent changes rewritten every time plus at most two other sections, a
-    10,000-token response cap and a 10-minute limit, a new guide version (ADR 0009).
+    recent changes rewritten every time plus at most two other sections, an
+    optional time limit (none by default), a new guide version (ADR 0009).
   - Rejected agent outputs are logged with their problems (`agent.output_rejected`).
-  - From the third attempt, groups whose analysis keeps failing are only counted
-    and a failing composition falls back to the analyses' summaries; both are
-    stated in the digest and reported to the admin channel.
+  - Quality first, always delivered (ADR 0007 amendment): failed analyses and
+    composition are retried with a "late" notice on attempt 3; from attempt 5, or
+    on the last attempt before the next run, failing groups are only counted and
+    a failing composition falls back to the analyses' summaries, both stated in
+    the digest and reported to the admin channel.
+  - A commit count GitHub cannot confirm (comparison failed) is sent from the
+    third attempt with a note; a real mismatch is still never sent.
+  - Tool-budget messages ask each agent to finish its own way (analysis agents
+    were told to call `write_section`); analysis budget 20 calls.
   - Tags and releases are reported in the window that ends when HEAD was read, so
     one first seen during a digest's own sync is not reported twice.
   - One guide update when a new run first finishes an earlier digest.

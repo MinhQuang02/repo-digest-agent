@@ -38,7 +38,6 @@ class ScriptedGuideModel:
         self.requests: Counter[str] = Counter()
         self.gate: asyncio.Event | None = None  # when set, every request waits for it
         self.update_delay = 0.0  # seconds each guide-update request takes
-        self.update_settings: list[dict[str, object]] = []
         self.failing_groups: set[str] = set()  # group keys whose analysis always fails
         self.compose_fails = False
 
@@ -65,7 +64,6 @@ class ScriptedGuideModel:
             return
         if info.output_tools and "<current_guide>" in prompt:
             self.requests["guide-update"] += 1
-            self.update_settings.append(dict(info.model_settings or {}))
             await asyncio.sleep(self.update_delay)
             yield _final(info, {"updates": [
                 {"section": "recent_changes", "markdown": SECTION_TEXT, "reason": "new changes"},

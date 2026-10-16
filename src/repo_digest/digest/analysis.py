@@ -202,6 +202,7 @@ async def analyze_group(
         workspace=run.workspace,
         label=f"analysis:{group.key}",
         tool_budget=run.config.analysis_tool_budget,
+        finish="give your final analysis",
         mirror=run.mirror,
         group=group,
     )
@@ -238,7 +239,7 @@ async def analyze_group(
             result = await agent.run(
                 prompt,
                 deps=deps,
-                usage_limits=UsageLimits(request_limit=40, tool_calls_limit=60),
+                usage_limits=UsageLimits(request_limit=60, tool_calls_limit=80),
                 event_stream_handler=drain,
             )
         except Exception as exc:  # the attempt is retried; nothing was stored yet

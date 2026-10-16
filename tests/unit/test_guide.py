@@ -258,7 +258,15 @@ async def test_tool_budget_reminds_then_refuses(tmp_path: Path) -> None:
         ctx: Any = SimpleNamespace(deps=deps)
         assert "exploration calls" not in await list_dir(ctx)
         assert "exploration calls" not in await list_dir(ctx)
-        assert "Save your remaining sections" in await list_dir(ctx)
+        assert "Now save your remaining sections" in await list_dir(ctx)
         await list_dir(ctx)
         with pytest.raises(ModelRetry, match="budget used up"):
             await list_dir(ctx)
+        # Other agents are asked to finish their own way.
+        deps = CodeDeps(sandbox=sandbox, workspace="ws", label="t", tool_budget=1,
+                        finish="give your final analysis")  # fmt: skip
+        ctx = SimpleNamespace(deps=deps)
+        await list_dir(ctx)
+        reminder = await list_dir(ctx)
+        assert "Now give your final analysis" in reminder
+        assert "write_section" not in reminder

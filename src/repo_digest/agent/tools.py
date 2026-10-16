@@ -25,15 +25,16 @@ class CodeDeps:
     stats: AgentStats = field(default_factory=AgentStats)
     tool_budget: int | None = None
     tools_used: int = 0
+    # What the budget messages ask for: each agent finishes in its own way.
+    finish: str = "save your remaining sections with write_section"
 
 
 BUDGET_REMINDER = (
-    "[You have used {used} of your {budget} exploration calls. Save your remaining "
-    "sections now with write_section; explore further only to fill a specific gap.]"
+    "[You have used {used} of your {budget} exploration calls. Now {finish}; explore "
+    "further only to fill a specific gap.]"
 )
 BUDGET_EXHAUSTED = (
-    "Exploration budget used up ({used} calls). Write your remaining sections now with "
-    "write_section from what you have learned."
+    "Exploration budget used up ({used} calls). Now {finish}, from what you have learned."
 )
 
 
@@ -42,14 +43,16 @@ async def _call(ctx: RunContext[Any], op: str, **args: Any) -> str:
     deps.tools_used += 1
     budget = deps.tool_budget
     if budget and deps.tools_used > 2 * budget:
-        raise ModelRetry(BUDGET_EXHAUSTED.format(used=deps.tools_used - 1))
+        raise ModelRetry(BUDGET_EXHAUSTED.format(used=deps.tools_used - 1, finish=deps.finish))
     try:
         output = await deps.sandbox.call(op, deps.workspace, **args)
     except ToolError as exc:
         raise ModelRetry(str(exc)) from None
     result = wrap_data(output)
     if budget and deps.tools_used > budget:
-        result += "\n" + BUDGET_REMINDER.format(used=deps.tools_used, budget=budget)
+        result += "\n" + BUDGET_REMINDER.format(
+            used=deps.tools_used, budget=budget, finish=deps.finish
+        )
     return result
 
 

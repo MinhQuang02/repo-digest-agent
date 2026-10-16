@@ -98,7 +98,6 @@ async def test_digest_sends_acknowledges_and_updates_the_guide(
     assert outcome.details["guide"]["changes"] == [
         {"section": "recent_changes", "reason": "new changes"}
     ]
-    assert guide_model.update_settings[0]["max_tokens"] == 10_000
 
 
 async def test_a_slow_guide_update_gives_up_and_keeps_the_guide(
@@ -275,9 +274,13 @@ async def test_a_group_that_cannot_be_analysed_is_counted_after_retries(
     github.pull_request(2, bad)
     guide_model.failing_groups = {"pr-2"}
 
-    with pytest.raises(RuntimeError, match="analysis failed for 1 of 2 groups"):
-        await handle(services, await new_job(services, sub, JobKind.DIGEST, attempt=1))
-    outcome = await handle(services, await new_job(services, sub, JobKind.DIGEST, attempt=3))
+    # Retried first (quality before time), with one notice to the chat on attempt 3.
+    for attempt in (1, 3, 4):
+        with pytest.raises(RuntimeError, match="analysis failed for 1 of 2 groups"):
+            await handle(services, await new_job(services, sub, JobKind.DIGEST, attempt=attempt))
+    late = [t for t in sent_texts(mock_http, CHAT) if "sẽ đến muộn hơn thường lệ" in t]
+    assert len(late) == 1
+    outcome = await handle(services, await new_job(services, sub, JobKind.DIGEST, attempt=5))
 
     text = sent_texts(mock_http, CHAT)[-1]
     assert "#1</a>" in text
@@ -299,14 +302,67 @@ async def test_composition_falls_back_to_the_analyses_after_retries(
     guide_model.compose_fails = True
 
     with pytest.raises(Exception):  # noqa: B017, PT011 - the model keeps failing
-        await handle(services, await new_job(services, sub, JobKind.DIGEST, attempt=2))
-    await handle(services, await new_job(services, sub, JobKind.DIGEST, attempt=3))
+        await handle(services, await new_job(services, sub, JobKind.DIGEST, attempt=4))
+    await handle(services, await new_job(services, sub, JobKind.DIGEST, attempt=5))
 
     text = sent_texts(mock_http, CHAT)[-1]
     assert "✨ <b>Tính năng mới</b>\n• Thêm một tính năng mới cho ứng dụng demo." in text
     assert "bước biên tập lỗi" in text
     [digest] = [d for d in await rows(services, Digest) if d.status == DigestStatus.ACKED]
     assert digest.pending_sha == feature
+
+
+async def test_the_last_attempt_before_the_next_run_always_delivers(
+    services: Services,
+    mock_http: respx.MockRouter,
+    github: FakeGitHub,
+    guide_model: ScriptedGuideModel,
+    clock: Clock,
+) -> None:
+    sub = await imported(services, mock_http)
+    feature = github.origin.commit("feat: x (#1)", {"python/x.py": "x = 1\n"})
+    github.pull_request(1, feature)
+    guide_model.compose_fails = True
+    async with services.sessions() as session, session.begin():
+        row = await session.get(Subscription, sub.id)
+        assert row is not None
+        row.next_run_at = clock() + timedelta(hours=1)  # no time left for a retry
+
+    await handle(services, await new_job(services, sub, JobKind.DIGEST, attempt=1))
+
+    assert "bước biên tập lỗi" in sent_texts(mock_http, CHAT)[-1]
+
+
+async def test_a_commit_count_github_cannot_confirm_is_sent_with_a_note_later(
+    services: Services, mock_http: respx.MockRouter, github: FakeGitHub
+) -> None:
+    sub = await imported(services, mock_http)
+    feature = github.origin.commit("feat: x (#1)", {"python/x.py": "x = 1\n"})
+    github.pull_request(1, feature)
+    github.compare_status = 404  # e.g. GitHub dropped the old commit after a force-push
+
+    with pytest.raises(DigestHeldError, match="không đối chiếu được"):
+        await handle(services, await new_job(services, sub, JobKind.DIGEST, attempt=1))
+    await handle(services, await new_job(services, sub, JobKind.DIGEST, attempt=3))
+
+    text = sent_texts(mock_http, CHAT)[-1]
+    assert "#1</a>" in text
+    assert "ℹ️ Giới hạn của lần review này: không đối chiếu được số commit với GitHub" in text
+    [digest] = [d for d in await rows(services, Digest) if d.status == DigestStatus.ACKED]
+    assert digest.report["verdict"] == "warn"
+
+
+async def test_a_real_commit_count_mismatch_is_never_sent(
+    services: Services, mock_http: respx.MockRouter, github: FakeGitHub
+) -> None:
+    sub = await imported(services, mock_http)
+    github.origin.commit("feat: x", {"python/x.py": "x\n"})
+    github.compare_override = {"status": "ahead", "ahead_by": 5, "behind_by": 0}
+
+    for attempt in (3, 5, 12):
+        with pytest.raises(DigestHeldError, match="số commit lệch"):
+            await handle(services, await new_job(services, sub, JobKind.DIGEST, attempt=attempt))
+    assert await rows(services, Digest) == []
 
 
 async def test_digest_retries_stop_an_hour_before_the_next_run(

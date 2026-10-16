@@ -479,24 +479,28 @@ message type.
 2. A new digest catches up with a sync, then fixes `pending` (HEAD, its tree, when
    it was read) in a `digests` row; retries of the same job reuse that row.
 3. A blocking cross-check holds the digest (the attempt fails); from the third
-   attempt the chat is told the digest is delayed.
+   attempt the chat is told the digest is delayed. When GitHub's comparison
+   fails (rather than disagrees), the digest is sent from the third attempt with
+   a "not confirmed with GitHub" note; a real count mismatch is never sent.
 4. Map: one agent per group that passed the prefilter (guide first in the prompt,
    so groups share the provider cache; `get_diff`, `get_commit` and the code tools
    at HEAD; a small tool budget). Results are stored in `group_analyses` as they
    finish; unchanged groups reuse an earlier digest's analysis.
 5. Reduce: one agent writes the lines; the harness checks that every analysed
-   group appears exactly once (in a line or among the counted ones). From the
-   third attempt, a group whose analysis keeps failing is only counted and a
-   failing composition falls back to the analyses' own summaries; the digest says
-   so in its limitations line, so one bad group cannot block every later digest.
+   group appears exactly once (in a line or among the counted ones). Quality comes
+   before delivery time ([ADR 0007](adr/0007-digest-retries-and-resumable-delivery.md)):
+   a failed analysis or composition is retried (the chat gets a "late" notice on
+   attempt 3), and only from attempt `DIGEST_FALLBACK_FROM_ATTEMPT` (default 5) or
+   on the last attempt before the next run is a failing group only counted, or the
+   composition replaced by the analyses' own summaries; the digest says so in its
+   limitations line, so the digest always arrives.
 6. Messages are stored in `deliveries`, sent one by one, then the checkpoint
    advances in the same transaction that marks the digest acknowledged.
 7. Guide update with the analyses acknowledged since the current guide version:
    "recent major changes" is rewritten, at most two other sections are replaced
-   and only when they became wrong (`GUIDE_UPDATE_MAX_TOKENS`, default 10,000 per
-   response; `GUIDE_UPDATE_TIMEOUT_SECONDS`, default 600). A failure or timeout
-   leaves `guide_sha` behind and is reported to the admin channel; the next
-   update covers the range.
+   and only when they became wrong (an optional `GUIDE_UPDATE_TIMEOUT_SECONDS`,
+   none by default). A failure leaves `guide_sha` behind and is reported to the
+   admin channel; the next update covers the range.
 8. Retries: 15 min, 30 min, 1 h, 2 h, 4 h, … until an hour before the next run.
 - System errors, pause/resume notices and a daily heartbeat go to the admin
   channel.

@@ -31,6 +31,25 @@ content twice after a partial delivery.
   chat gets a one-line notice that the digest is delayed, the admin channel gets
   the details, and nothing is acknowledged. Digests resume once the check passes.
 
+### Amendment (2026-10-16, during P4): quality first, but always delivered
+
+The user's rule: a correct, well-analysed digest matters more than its delivery
+time (the cron time can be set earlier), and a digest must always arrive unless
+the failure is severe.
+
+- A group analysis or the composition that fails makes the attempt fail, and the
+  retry redoes only what is missing. From attempt `DIGEST_FALLBACK_FROM_ATTEMPT`
+  (default 5, about four hours after the cron time), or on the last attempt
+  before the next run, the digest goes out anyway: failed groups are only
+  counted, a failed composition is replaced by the analyses' own summaries, and
+  the limitations line says so. The chat gets a "late" notice on attempt 3.
+- When GitHub's comparison fails (it cannot confirm the commit count, as opposed
+  to disagreeing with git), the digest is held for two attempts, then sent from
+  the third one with a "not confirmed with GitHub" note. A real count mismatch is
+  still never sent.
+- Time limits that would trade quality for speed are off by default (the guide
+  update has an optional one, `GUIDE_UPDATE_TIMEOUT_SECONDS`).
+
 ## Consequences
 
 - Digests usually arrive the same day despite transient failures.

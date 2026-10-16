@@ -88,12 +88,15 @@ class WorkerConfig(ApiConfig):
     guide_tool_budget_per_section: int = Field(default=60, ge=5)
     # Digests (phase P4)
     analysis_concurrency: int = Field(default=4, ge=1, le=16)
-    analysis_tool_budget: int = Field(default=12, ge=1)
+    analysis_tool_budget: int = Field(default=20, ge=1)
     digest_held_notice_after: int = Field(default=3, ge=1)
-    # The guide update runs after the ack; past its time limit the guide keeps its
-    # version and the next update covers the range (ADR 0009).
-    guide_update_max_tokens: int = Field(default=10_000, ge=1024)
-    guide_update_timeout_seconds: float = Field(default=600.0, gt=0)
+    # A correct, well-analysed digest comes first, delivery time second: failed
+    # analyses and composition are retried, and only from this attempt (about four
+    # hours after the cron time), or on the last attempt before the next run, does
+    # the digest go out without them.
+    digest_fallback_from_attempt: int = Field(default=5, ge=1)
+    # Optional limit for the guide update (it runs after the ack); none by default.
+    guide_update_timeout_seconds: float | None = Field(default=None, gt=0)
     agent_request_limit: int = Field(default=250, ge=10)
     agent_tool_call_limit: int = Field(default=500, ge=10)
     # Tunables

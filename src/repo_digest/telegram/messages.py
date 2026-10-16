@@ -95,6 +95,13 @@ def admin_cross_checks(subscription_id: int, repo: str, verdict: str, items: lis
     )
 
 
+def digest_late(repo: str) -> str:
+    return (
+        f"⏳ Bản tin của <b>{escape_html(repo)}</b> sẽ đến muộn hơn thường lệ: bước phân tích "
+        "đang được thử lại để bản tin đầy đủ và chính xác. Quản trị viên đã được báo."
+    )
+
+
 def digest_delayed(repo: str) -> str:
     return (
         f"⏳ Bản tin của <b>{escape_html(repo)}</b> đang bị hoãn: dữ liệu từ GitHub chưa khớp "

@@ -38,6 +38,7 @@ from repo_digest.guide.sections import assemble, check_guide
 from repo_digest.guide.store import read_version, write_version
 from repo_digest.guide.update import parse_guide, update_guide
 from repo_digest.guide.workspace import create_workspace, remove_workspace
+from repo_digest.scheduler import queue
 from repo_digest.storage.models import (
     Checkpoint,
     Delivery,
@@ -61,9 +62,9 @@ if TYPE_CHECKING:
 
 log = structlog.get_logger(__name__)
 
-# From this attempt (45 min after the first) failed analyses and composition are
-# worked around instead of retried.
-FALLBACK_FROM_ATTEMPT = 3
+# From this attempt (45 min after the first), a digest whose commit count GitHub
+# could not confirm (the comparison failed, not disagreed) is sent with a note.
+UNCONFIRMED_COUNT_FROM_ATTEMPT = 3
 
 
 class DigestHeldError(RuntimeError):
@@ -100,6 +101,11 @@ async def run_digest(
         )
     details: dict[str, Any] = {}
     run_id = await _run_id(services, job)
+    async with services.sessions() as session:
+        last = not await queue.will_retry(session, job, services.clock())
+    # Quality first: a failed agent step is retried; the digest goes out without it
+    # only late in the day's attempts, or on the last one (it must be delivered).
+    may_fall_back = last or job.attempt >= services.config.digest_fallback_from_attempt
     digest: Digest | None = None
     if open_digest is not None:
         if open_digest.status == DigestStatus.RENDERED:
@@ -116,10 +122,10 @@ async def run_digest(
             await _set_status(services, open_digest.id, DigestStatus.ABANDONED)
             details["abandoned"] = open_digest.id
     if digest is None:
-        digest = await _start(services, ctx, info, job, start)
+        digest = await _start(services, ctx, info, job, start, last=last)
     workspace = services.workspaces_dir / f"{info.id}-digest-{digest.pending_sha[:12]}"
     try:
-        details |= await _produce(services, ctx, info, digest, workspace, job.attempt)
+        details |= await _produce(services, ctx, info, digest, workspace, job, may_fall_back)
         details["delivery"] = await _deliver_and_ack(services, info, digest, run_id)
         details["guide"] = await _update_guide_safely(services, ctx, info, digest, workspace)
     finally:
@@ -128,23 +134,46 @@ async def run_digest(
 
 
 async def _start(
-    services: "Services", ctx: RepoContext, info: SubInfo, job: Job, start: Position | None
+    services: "Services",
+    ctx: RepoContext,
+    info: SubInfo,
+    job: Job,
+    start: Position | None,
+    *,
+    last: bool = False,
 ) -> Digest:
     report = await collect(ctx, start=start)
-    issues = list(report["checks"]["warnings"]) + list(report["limitations"])
     if report["verdict"] == "hold":
         count, coverage = report["checks"]["commit_count"], report["checks"]["group_coverage"]
         blocking = []
-        if count.get("mismatch"):
+        unconfirmed = "error" in count  # GitHub's comparison failed: nothing to compare
+        if unconfirmed:
+            blocking.append(f"không đối chiếu được số commit với GitHub ({count['error']})")
+        elif count.get("mismatch"):
             blocking.append(f"số commit lệch với GitHub: {count}")
         if coverage["uncovered"] or coverage["duplicated"]:
             blocking.append(f"nhóm PR không phủ đúng: {coverage}")
-        await services.admin.notify(
-            messages.admin_cross_checks(info.id, info.repo, "hold", blocking + issues)
-        )
-        if job.attempt == services.config.digest_held_notice_after:
-            await _send_chat(services, info, messages.digest_delayed(info.repo))
-        raise DigestHeldError("; ".join(blocking))
+        issues = list(report["checks"]["warnings"]) + list(report["limitations"])
+        if (
+            unconfirmed
+            and len(blocking) == 1
+            and (last or job.attempt >= UNCONFIRMED_COUNT_FROM_ATTEMPT)
+        ):
+            # Git's own count stands; the digest goes out and says it was not confirmed.
+            report["verdict"] = "warn"
+            report["limitations"] = [
+                *report["limitations"],
+                "không đối chiếu được số commit với GitHub",
+            ]
+            report["checks"]["warnings"] = [*report["checks"]["warnings"], blocking[0]]
+        else:
+            await services.admin.notify(
+                messages.admin_cross_checks(info.id, info.repo, "hold", blocking + issues)
+            )
+            if job.attempt == services.config.digest_held_notice_after:
+                await _send_chat(services, info, messages.digest_delayed(info.repo))
+            raise DigestHeldError("; ".join(blocking))
+    issues = list(report["checks"]["warnings"]) + list(report["limitations"])
     if issues:
         await services.admin.notify(
             messages.admin_cross_checks(info.id, info.repo, report["verdict"], issues)
@@ -175,9 +204,15 @@ async def _produce(
     info: SubInfo,
     digest: Digest,
     workspace: Path,
-    attempt: int,
+    job: Job,
+    may_fall_back: bool,
 ) -> dict[str, Any]:
-    """Analyses, composition and rendering; returns statistics. Idempotent per digest."""
+    """Analyses, composition and rendering; returns statistics. Idempotent per digest.
+
+    A failed analysis or composition fails the attempt (the retry redoes only what
+    is missing) unless ``may_fall_back``: then the digest goes out without it and
+    says so.
+    """
     if digest.status == DigestStatus.RENDERED:
         return {}
     groups = await load_groups(services.sessions, info.id, digest.report)
@@ -213,8 +248,9 @@ async def _produce(
             stats["analysis_agents"], failed = await analyze_groups(run, guide, todo, save)
             analyses = await _analyses(services, digest, analysed)
             if failed:
-                if attempt < FALLBACK_FROM_ATTEMPT and len(failed) > len(analysed) // 4:
+                if not may_fall_back:
                     count = f"{len(failed)} of {len(analysed)}"
+                    await _tell_late(services, info, job, f"không phân tích được {failed[:10]}")
                     raise RuntimeError(f"analysis failed for {count} groups: {failed[:10]}")
                 labels = [g.links(info.repo)[0].label for g in todo if g.key in failed]
                 notes.append(
@@ -224,7 +260,7 @@ async def _produce(
                 await services.admin.notify(
                     messages.admin_note(f"#{info.id} {info.repo}: không phân tích được {failed}")
                 )
-        if draft is None:
+        if draft is None and analyses:
             titles = {g.key: (g.pull_request or {}).get("title", "") for g in analysed}
             try:
                 draft, stats["compose"] = await compose(
@@ -232,7 +268,9 @@ async def _produce(
                     context=_context_line(digest),
                 )  # fmt: skip
             except Exception as exc:
-                if attempt < FALLBACK_FROM_ATTEMPT:
+                if not may_fall_back:
+                    reason = f"soạn bản tin lỗi: {type(exc).__name__}: {str(exc)[:200]}"
+                    await _tell_late(services, info, job, reason)
                     raise
                 error = f"{type(exc).__name__}: {str(exc)[:300]}"
                 log.warning("digest.compose_fallback", subscription_id=info.id, error=error)
@@ -407,27 +445,24 @@ async def _update_guide(
     config = services.config
     try:
         model, settings, label = services.model_factory()("glm")
-        # Every replaced section is output to write: a smaller cap bounds a runaway.
-        max_tokens = min(int(settings.get("max_tokens", config.guide_update_max_tokens)),
-                         config.guide_update_max_tokens)  # fmt: skip
         deps = CodeDeps(
             sandbox=services.sandbox,
             workspace=workspace.name,
             label="guide-update",
             tool_budget=config.analysis_tool_budget * 2,
+            finish="return the updated sections",
         )
+        limit = config.guide_update_timeout_seconds  # None: no limit (the default)
         try:
-            async with asyncio.timeout(config.guide_update_timeout_seconds):
+            async with asyncio.timeout(limit):
                 new_sections, changes = await update_guide(
-                    model, {**settings, "max_tokens": max_tokens}, deps, repo=info.repo,
-                    old_sha=version.sha, new_sha=digest.pending_sha, sections=sections,
-                    analyses=analyses, rewritten=list(digest.report.get("removed") or []),
-                    root=workspace,
+                    model, settings, deps, repo=info.repo, old_sha=version.sha,
+                    new_sha=digest.pending_sha, sections=sections, analyses=analyses,
+                    rewritten=list(digest.report.get("removed") or []), root=workspace,
                 )  # fmt: skip
         except TimeoutError:
             raise RuntimeError(
-                f"no valid update within {config.guide_update_timeout_seconds:.0f} s "
-                f"({deps.stats.requests} responses)"
+                f"no valid update within {limit} s ({deps.stats.requests} responses)"
             ) from None
         if problems := check_guide(workspace, new_sections):
             raise RuntimeError("updated guide failed its check: " + "; ".join(problems)[:500])
@@ -474,6 +509,15 @@ async def _send_chat(
                 raise
             return None
     raise RuntimeError("chat migrated twice")
+
+
+async def _tell_late(services: "Services", info: SubInfo, job: Job, reason: str) -> None:
+    """Tell the chat and the admin channel once that the digest is late."""
+    if job.attempt == services.config.digest_held_notice_after:
+        await services.admin.notify(
+            messages.admin_note(f"#{info.id} {info.repo}: bản tin đang thử lại ({reason})")
+        )
+        await _send_chat(services, info, messages.digest_late(info.repo))
 
 
 async def _analyses(

@@ -123,16 +123,27 @@ async def cancel(session: AsyncSession, job_id: int, now: datetime, reason: str)
     )
 
 
+def retry_delay(job: Job) -> timedelta:
+    delays = DIGEST_RETRY_DELAYS if job.kind == JobKind.DIGEST else RETRY_DELAYS
+    return delays[min(job.attempt, len(delays)) - 1]
+
+
+async def will_retry(session: AsyncSession, job: Job, now: datetime) -> bool:
+    """Whether a failure of the job's current attempt would be retried."""
+    if job.attempt >= job.max_attempts:
+        return False
+    if job.kind != JobKind.DIGEST:
+        return True
+    next_run = await session.scalar(
+        select(Subscription.next_run_at).where(Subscription.id == job.subscription_id)
+    )
+    return next_run is None or now + retry_delay(job) <= next_run - DIGEST_RETRY_MARGIN
+
+
 async def fail(session: AsyncSession, job: Job, error: str, now: datetime) -> bool:
     """Record a failed attempt. Returns True if the job will be retried."""
-    delays = DIGEST_RETRY_DELAYS if job.kind == JobKind.DIGEST else RETRY_DELAYS
-    delay = delays[min(job.attempt, len(delays)) - 1]
-    retry = job.attempt < job.max_attempts
-    if retry and job.kind == JobKind.DIGEST:
-        next_run = await session.scalar(
-            select(Subscription.next_run_at).where(Subscription.id == job.subscription_id)
-        )
-        retry = next_run is None or now + delay <= next_run - DIGEST_RETRY_MARGIN
+    delay = retry_delay(job)
+    retry = await will_retry(session, job, now)
     values: dict[str, Any] = {"locked_by": None, "last_error": error[:2000]}
     if retry:
         values |= {"state": JobState.QUEUED, "scheduled_at": now + delay}

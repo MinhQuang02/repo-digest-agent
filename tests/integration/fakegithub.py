@@ -34,6 +34,7 @@ class FakeGitHub:
         self.pull_requests: dict[str, list[dict[str, Any]]] = {}  # sha -> GraphQL PR nodes
         self.releases: list[dict[str, Any]] = []
         self.compare_override: dict[str, Any] | None = None
+        self.compare_status: int | None = None  # an HTTP error for every comparison
         base = f"{API_URL}/repos/{owner}/{name}"
         router.get(f"{API_URL}/repositories/{REPO_ID}").mock(side_effect=self._repository)
         router.get(f"{API_URL}/repos/{owner}/{name}").mock(side_effect=self._repository)
@@ -124,6 +125,8 @@ class FakeGitHub:
         return httpx.Response(200, text=self.origin.head(ref) + "\n")
 
     def _compare(self, request: httpx.Request, a: str, b: str) -> httpx.Response:
+        if self.compare_status is not None:
+            return httpx.Response(self.compare_status, json={"message": "Not Found"})
         if self.compare_override is not None:
             return httpx.Response(200, json=self.compare_override)
         ahead = int(self.origin.git("rev-list", "--count", b, f"^{a}"))
