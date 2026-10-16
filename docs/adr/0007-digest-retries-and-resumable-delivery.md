@@ -49,6 +49,16 @@ the failure is severe.
   still never sent.
 - Time limits that would trade quality for speed are off by default (the guide
   update has an optional one, `GUIDE_UPDATE_TIMEOUT_SECONDS`).
+- A dead model is told apart from a bad answer: the model is probed (one tiny
+  request, each try bounded by the idle timeout) before the agents run and after
+  any agent failure. A failed probe ends the attempt at once, so a refusing model
+  is found in seconds and a silent one within minutes, instead of after every
+  agent run has timed out. The admin channel is told at once, the chat from the
+  second attempt (a short outage alarms nobody), each once per digest.
+- Whether it is time to fall back is decided when the failure happens, not when
+  the attempt starts, since a slow attempt may outlive its retries.
+- A digest that went out without some analyses never calls the rest "nothing
+  notable": it says the content was not fully analysed.
 
 ## Consequences
 

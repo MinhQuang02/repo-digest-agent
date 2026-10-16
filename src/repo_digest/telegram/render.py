@@ -56,6 +56,7 @@ class DigestView:
     items: list[Item] = field(default_factory=list)
     rest: int = 0  # changes only counted
     rest_hint: str = ""
+    unanalysed: int = 0  # changes the model could not analyse (among the counted ones)
     limitations: list[str] = field(default_factory=list)
 
 
@@ -86,6 +87,12 @@ def _blocks(view: DigestView) -> list[list[str]]:
     compare = f' · <a href="{view.compare_url}">so sánh</a>' if view.compare_url else ""
     if view.changes == 0:
         summary = "Không có commit hay thay đổi gì mới."
+    elif not view.items and view.unanalysed:
+        # Never "nothing notable" when part of it was not looked at.
+        summary = (
+            f"{view.changes} thay đổi ({view.commits} commit), chưa phân tích được hết nội dung"
+            f"{compare}"
+        )
     elif not view.items:
         summary = (
             f"{view.changes} thay đổi ({view.commits} commit), nhưng không có gì đáng chú ý"

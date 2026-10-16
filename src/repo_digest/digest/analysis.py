@@ -22,6 +22,7 @@ from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 
 from repo_digest.agent.harness import ResponseLogger, drain, trim_old_tool_results
+from repo_digest.agent.models import ModelDownError, check_model
 from repo_digest.agent.tools import CODE_TOOLS, CodeDeps, wrap_data
 from repo_digest.config import WorkerConfig
 from repo_digest.digest.groups import ChangeGroup
@@ -173,7 +174,8 @@ async def analyze_groups(
 
     Returns the agents' statistics and the keys of the groups whose analysis failed
     every attempt: one bad group must not stop the others (the caller decides
-    whether the digest goes on without it).
+    whether the digest goes on without it). A model that stopped answering
+    (``ModelDownError``) stops every group at once.
     """
     slots = asyncio.Semaphore(run.config.analysis_concurrency)
     stats: dict[str, dict[str, Any]] = {}
@@ -190,7 +192,14 @@ async def analyze_groups(
             await save(group, result)
             stats[group.key] = agent_stats
 
-    await asyncio.gather(*(one(group) for group in groups))
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            for group in groups:
+                tasks.create_task(one(group))
+    except ExceptionGroup as errors:  # the other groups were cancelled
+        down = [e for e in errors.exceptions if isinstance(e, ModelDownError)]
+        first: BaseException = down[0] if down else errors.exceptions[0]
+        raise first from None
     return stats, failed
 
 
@@ -245,6 +254,8 @@ async def analyze_group(
         except Exception as exc:  # the attempt is retried; nothing was stored yet
             last_error = f"{type(exc).__name__}: {str(exc)[:300]}"
             log.warning("analysis.failed", group=group.key, attempt=attempt, error=last_error)
+            # A bad answer is worth another try; a dead model is not (ModelDownError).
+            await check_model(run.model, run.settings, run.config)
             continue
         return result.output, {"attempts": attempt, **deps.stats.as_dict()}
     raise AnalysisFailedError(f"analysis of {group.key} failed: {last_error}")

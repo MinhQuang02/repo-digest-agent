@@ -102,6 +102,14 @@ def digest_late(repo: str) -> str:
     )
 
 
+def model_down(repo: str) -> str:
+    return (
+        f"⏳ Bản tin của <b>{escape_html(repo)}</b> sẽ đến muộn: model phân tích đang không "
+        "phản hồi. Hệ thống tự thử lại và gửi bản tin khi model hoạt động lại; nếu model vẫn "
+        "lỗi, bản tin sẽ được gửi không kèm phần phân tích."
+    )
+
+
 def digest_delayed(repo: str) -> str:
     return (
         f"⏳ Bản tin của <b>{escape_html(repo)}</b> đang bị hoãn: dữ liệu từ GitHub chưa khớp "

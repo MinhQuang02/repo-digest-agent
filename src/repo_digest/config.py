@@ -82,6 +82,10 @@ class WorkerConfig(ApiConfig):
     # Longest silence of a streamed response; GLM under load waits up to ~200 s
     # before its first chunk.
     llm_idle_timeout_seconds: float = Field(default=300.0, gt=0)
+    # Health probe of the model before and during a digest: tries, each bounded by
+    # the idle timeout, and the pause between them.
+    model_probe_attempts: int = Field(default=2, ge=1)
+    model_probe_pause_seconds: float = Field(default=15.0, ge=0)
     opus_effort: Literal["low", "medium", "high", "xhigh", "max"] = "xhigh"
     guide_agent_concurrency: int = Field(default=3, ge=1, le=6)
     guide_agent_attempts: int = Field(default=3, ge=1, le=10)

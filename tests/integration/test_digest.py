@@ -1,3 +1,4 @@
+import time
 from dataclasses import replace
 from datetime import timedelta
 
@@ -6,6 +7,7 @@ import pytest
 import respx
 from sqlalchemy import select
 
+from repo_digest.agent.models import ModelDownError
 from repo_digest.digest.pipeline import DigestHeldError
 from repo_digest.jobs.handlers import Services, handle
 from repo_digest.scheduler import queue
@@ -274,20 +276,25 @@ async def test_a_group_that_cannot_be_analysed_is_counted_after_retries(
     github.pull_request(2, bad)
     guide_model.failing_groups = {"pr-2"}
 
-    # Retried first (quality before time), with one notice to the chat on attempt 3.
-    for attempt in (1, 3, 4):
+    # Retried first (quality before time): one notice to the chat from attempt 3, one
+    # to the admin channel, whatever the number of attempts of the job.
+    job = await new_job(services, sub, JobKind.DIGEST)
+    for attempt in (1, 2, 3, 4):
+        job.attempt = attempt
         with pytest.raises(RuntimeError, match="analysis failed for 1 of 2 groups"):
-            await handle(services, await new_job(services, sub, JobKind.DIGEST, attempt=attempt))
+            await handle(services, job)
     late = [t for t in sent_texts(mock_http, CHAT) if "sẽ đến muộn hơn thường lệ" in t]
     assert len(late) == 1
-    outcome = await handle(services, await new_job(services, sub, JobKind.DIGEST, attempt=5))
+    job.attempt = 5
+    outcome = await handle(services, job)
 
     text = sent_texts(mock_http, CHAT)[-1]
     assert "#1</a>" in text
     assert "➕ Còn 1 thay đổi khác" in text
-    assert "1 thay đổi không phân tích được, chỉ được đếm (#2)" in text
+    assert "1 thay đổi chưa phân tích được, chỉ được đếm (#2)" in text
     assert outcome.details["delivery"]["sha"] == bad
-    assert any("không phân tích được" in t for t in sent_texts(mock_http, ADMIN_CHAT))
+    admin = [t for t in sent_texts(mock_http, ADMIN_CHAT) if "không phân tích được" in t]
+    assert len(admin) == 1
 
 
 async def test_composition_falls_back_to_the_analyses_after_retries(
@@ -363,6 +370,132 @@ async def test_a_real_commit_count_mismatch_is_never_sent(
         with pytest.raises(DigestHeldError, match="số commit lệch"):
             await handle(services, await new_job(services, sub, JobKind.DIGEST, attempt=attempt))
     assert await rows(services, Digest) == []
+
+
+async def test_a_dead_model_is_reported_at_once_and_the_digest_still_arrives(
+    services: Services,
+    mock_http: respx.MockRouter,
+    github: FakeGitHub,
+    guide_model: ScriptedGuideModel,
+) -> None:
+    sub = await imported(services, mock_http)
+    feature = github.origin.commit("feat: x (#1)", {"python/x.py": "x = 1\n"})
+    github.pull_request(1, feature)
+    guide_model.down = True
+    job = await new_job(services, sub, JobKind.DIGEST)
+
+    def model_down_notices(chat: int) -> list[str]:
+        return [t for t in sent_texts(mock_http, chat) if "không phản hồi" in t]
+
+    job.attempt = 1  # found by the probe: no agent ever starts
+    with pytest.raises(ModelDownError):
+        await handle(services, job)
+    assert guide_model.requests["analysis"] == 0
+    assert len(model_down_notices(ADMIN_CHAT)) == 1
+    assert model_down_notices(CHAT) == []  # a short outage does not alarm the chat
+    for attempt in (2, 3, 4):
+        job.attempt = attempt
+        with pytest.raises(ModelDownError):
+            await handle(services, job)
+    assert len(model_down_notices(ADMIN_CHAT)) == 1
+    [notice] = model_down_notices(CHAT)
+    assert "model phân tích đang không phản hồi" in notice
+
+    job.attempt = 5  # time to deliver anyway
+    outcome = await handle(services, job)
+
+    text = sent_texts(mock_http, CHAT)[-1]
+    assert "1 thay đổi (1 commit), chưa phân tích được hết nội dung" in text
+    assert "không có gì đáng chú ý" not in text
+    assert "1 thay đổi chưa phân tích được do model phân tích không phản hồi" in text
+    assert outcome.details["delivery"]["sha"] == feature
+    assert outcome.details["guide"] == {"skipped": "no analysed changes since the guide"}
+
+
+async def test_a_model_that_recovers_gives_the_full_digest_quietly(
+    services: Services,
+    mock_http: respx.MockRouter,
+    github: FakeGitHub,
+    guide_model: ScriptedGuideModel,
+) -> None:
+    sub = await imported(services, mock_http)
+    feature = github.origin.commit("feat: x (#1)", {"python/x.py": "x = 1\n"})
+    github.pull_request(1, feature)
+    guide_model.down = True
+    job = await new_job(services, sub, JobKind.DIGEST)
+    with pytest.raises(ModelDownError):
+        await handle(services, job)
+
+    guide_model.down = False
+    job.attempt = 2
+    await handle(services, job)
+
+    texts = sent_texts(mock_http, CHAT)
+    assert "✨ <b>Tính năng mới</b>" in texts[-1]
+    assert not any("không phản hồi" in t for t in texts)
+
+
+async def test_a_silent_model_is_found_within_the_probe_time_limit(
+    services: Services,
+    mock_http: respx.MockRouter,
+    github: FakeGitHub,
+    guide_model: ScriptedGuideModel,
+) -> None:
+    sub = await imported(services, mock_http)
+    feature = github.origin.commit("feat: x (#1)", {"python/x.py": "x = 1\n"})
+    github.pull_request(1, feature)
+    guide_model.hang = True
+    config = services.config.model_copy(update={"llm_idle_timeout_seconds": 0.2})
+    started = time.monotonic()
+
+    with pytest.raises(ModelDownError, match="no answer within"):
+        await handle(replace(services, config=config), await new_job(services, sub, JobKind.DIGEST))
+
+    assert time.monotonic() - started < 10
+
+
+async def test_a_model_dying_mid_digest_stops_every_group_at_once(
+    services: Services,
+    mock_http: respx.MockRouter,
+    github: FakeGitHub,
+    guide_model: ScriptedGuideModel,
+) -> None:
+    sub = await imported(services, mock_http)
+    for number in (1, 2, 3):
+        sha = github.origin.commit(f"feat: f{number} (#{number})", {f"python/f{number}.py": "x\n"})
+        github.pull_request(number, sha)
+    guide_model.before_analysis = lambda: setattr(guide_model, "down", True)
+
+    with pytest.raises(ModelDownError):
+        await handle(services, await new_job(services, sub, JobKind.DIGEST))
+
+    # Not three attempts per group: the first failure's probe ends the attempt.
+    assert guide_model.requests["refused"] <= 3 * 3
+    assert [d.status for d in await rows(services, Digest)] == [DigestStatus.COLLECTING]
+
+
+async def test_the_last_attempt_is_decided_when_the_failure_happens(
+    services: Services,
+    mock_http: respx.MockRouter,
+    github: FakeGitHub,
+    guide_model: ScriptedGuideModel,
+    clock: Clock,
+) -> None:
+    sub = await imported(services, mock_http)
+    feature = github.origin.commit("feat: x (#1)", {"python/x.py": "x = 1\n"})
+    github.pull_request(1, feature)
+    async with services.sessions() as session, session.begin():
+        row = await session.get(Subscription, sub.id)
+        assert row is not None
+        row.next_run_at = clock() + timedelta(hours=3)  # retries left when the attempt starts
+    guide_model.failing_groups = {"pr-1"}
+    guide_model.before_analysis = lambda: clock.advance(timedelta(hours=1))  # a slow model
+
+    await handle(services, await new_job(services, sub, JobKind.DIGEST))
+
+    text = sent_texts(mock_http, CHAT)[-1]
+    assert "1 thay đổi (1 commit), chưa phân tích được hết nội dung" in text
+    assert "1 thay đổi chưa phân tích được, chỉ được đếm (#1)" in text
 
 
 async def test_digest_retries_stop_an_hour_before_the_next_run(

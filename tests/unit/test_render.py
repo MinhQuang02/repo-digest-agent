@@ -104,3 +104,12 @@ def test_lines_stay_short_enough_to_keep_their_markup_whole() -> None:
     assert item.endswith(f'<a href="{PR}7">#7</a> +52)')
     assert len(message) < MAX_MESSAGE
     assert message.endswith("…")
+
+
+def test_unanalysed_changes_are_never_called_unremarkable() -> None:
+    [message] = render(view(changes=3, commits=4, rest=3, unanalysed=2))
+
+    assert "3 thay đổi (4 commit), chưa phân tích được hết nội dung" in message
+    assert "không có gì đáng chú ý" not in message
+    [quiet] = render(view(changes=3, commits=4, rest=3))
+    assert "nhưng không có gì đáng chú ý" in quiet

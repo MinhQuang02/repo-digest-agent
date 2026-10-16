@@ -54,6 +54,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the digest and reported to the admin channel.
   - A commit count GitHub cannot confirm (comparison failed) is sent from the
     third attempt with a note; a real mismatch is still never sent.
+  - Model health probe before the agents and after any agent failure: a dead model
+    ends the attempt in seconds (refused) or minutes (silent); the admin channel is
+    told at once, the chat from the second attempt, once per digest. Fallback is
+    decided when a failure happens; a partly analysed digest is never called
+    "nothing notable".
   - Tool-budget messages ask each agent to finish its own way (analysis agents
     were told to call `write_section`); analysis budget 20 calls.
   - Tags and releases are reported in the window that ends when HEAD was read, so

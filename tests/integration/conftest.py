@@ -162,6 +162,7 @@ async def services(
             "TELEGRAM_BOT_TOKEN": BOT_TOKEN,
             "TELEGRAM_ADMIN_CHAT_ID": str(ADMIN_CHAT),
             "MAX_CONCURRENT_JOBS": "2",
+            "MODEL_PROBE_PAUSE_SECONDS": "0",
         },
     )
     async with sandbox_service(tmp_path / "data" / "workspaces") as sandbox:

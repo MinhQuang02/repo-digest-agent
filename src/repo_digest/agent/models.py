@@ -8,14 +8,22 @@ request is abandoned after ``LLM_IDLE_TIMEOUT_SECONDS`` and retried by the SDK.
 Output is capped per request.
 Opus 5.5 uses the Anthropic API with an explicit effort, prompt caching and the
 server-side refusal fallback.
+
+``probe_model`` tells a dead endpoint from a bad answer: one tiny request with a
+hard time limit.
 """
 
+import asyncio
+from collections.abc import Awaitable, Callable
 from typing import Literal
 
 import anthropic
 import openai
+import structlog
 from anthropic import AsyncAnthropic
 from openai import AsyncOpenAI
+from pydantic_ai.direct import model_request_stream
+from pydantic_ai.messages import ModelRequest
 from pydantic_ai.models import Model
 from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings
@@ -25,11 +33,66 @@ from pydantic_ai.settings import ModelSettings
 
 from repo_digest.config import WorkerConfig
 
+log = structlog.get_logger(__name__)
+
 ModelKind = Literal["glm", "opus"]
+PROBE_PROMPT = "Reply with the single word OK."
 
 
 class ModelUnavailableError(RuntimeError):
     """The model's endpoint or key is not configured."""
+
+
+class ModelDownError(RuntimeError):
+    """The model endpoint does not answer: it refuses, fails or stays silent."""
+
+
+async def probe_model(
+    model: Model,
+    settings: ModelSettings,
+    *,
+    time_limit: float,
+    attempts: int = 2,
+    pause: float = 15.0,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> None:
+    """Raise ``ModelDownError`` unless the model answers one tiny request.
+
+    Each try is bounded by ``time_limit`` whatever the client's own retries do, so a
+    silent endpoint is found in minutes rather than after every agent run of a
+    digest has timed out. Any answer counts, whatever its content.
+    """
+    error = ""
+    for attempt in range(1, attempts + 1):
+        try:
+            async with asyncio.timeout(time_limit):
+                async with model_request_stream(
+                    model,
+                    [ModelRequest.user_text_prompt(PROBE_PROMPT)],
+                    model_settings={**settings, "max_tokens": 64},
+                ) as stream:
+                    async for _ in stream:
+                        pass
+            return
+        except TimeoutError:
+            error = f"no answer within {time_limit:.0f} s"
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {str(exc)[:200]}"
+        log.warning("model.probe_failed", attempt=attempt, error=error)
+        if attempt < attempts:
+            await sleep(pause)
+    raise ModelDownError(error)
+
+
+async def check_model(model: Model, settings: ModelSettings, config: WorkerConfig) -> None:
+    """``probe_model`` with the configured timeout, attempts and pause."""
+    await probe_model(
+        model,
+        settings,
+        time_limit=config.llm_idle_timeout_seconds,
+        attempts=config.model_probe_attempts,
+        pause=config.model_probe_pause_seconds,
+    )
 
 
 def build_model(kind: str, config: WorkerConfig) -> tuple[Model, ModelSettings, str]:

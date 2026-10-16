@@ -7,11 +7,14 @@
 3. A blocking cross-check (commit count, group coverage) holds the digest: the
    attempt fails and is retried; from the N-th attempt the chat is told the
    digest is delayed and the admin channel gets the details.
-4. Map: every group that passed the prefilter is analysed (stored as it finishes).
-   Reduce: the digest's lines are composed and checked for coverage. A group whose
-   analysis keeps failing is only counted, and composition that keeps failing
-   falls back to the analyses' own summaries, both said in the digest: a bad group
-   or a bad day of the model must not hold back every later digest too.
+4. The model is probed (one tiny request with a hard time limit), then every group
+   that passed the prefilter is analysed (stored as it finishes; the map), then
+   the digest's lines are composed and checked for coverage (the reduce). A dead
+   model, a failed analysis or a failed composition fails the attempt and is
+   retried; late in the day's attempts, or when no retry is left, the digest goes
+   out without that step (unanalysed groups only counted, lines taken from the
+   analyses) and says so. The chat hears about a dead model from the second
+   attempt, the admin channel at once.
 5. The messages are rendered and stored, then sent one by one (each message_id is
    stored at once), then the checkpoint advances to ``pending`` in the same
    transaction that marks the digest acknowledged.
@@ -28,8 +31,11 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import structlog
+from pydantic_ai.models import Model
+from pydantic_ai.settings import ModelSettings
 from sqlalchemy import func, select, update
 
+from repo_digest.agent.models import ModelDownError, check_model
 from repo_digest.agent.tools import CodeDeps
 from repo_digest.digest.analysis import AnalysisRun, GroupAnalysisResult, analyze_groups
 from repo_digest.digest.compose import DigestDraft, compose, fallback_draft
@@ -65,6 +71,7 @@ log = structlog.get_logger(__name__)
 # From this attempt (45 min after the first), a digest whose commit count GitHub
 # could not confirm (the comparison failed, not disagreed) is sent with a note.
 UNCONFIRMED_COUNT_FROM_ATTEMPT = 3
+EDITING_FAILED = "các dòng lấy thẳng từ phân tích từng thay đổi (bước biên tập lỗi)"
 
 
 class DigestHeldError(RuntimeError):
@@ -101,11 +108,6 @@ async def run_digest(
         )
     details: dict[str, Any] = {}
     run_id = await _run_id(services, job)
-    async with services.sessions() as session:
-        last = not await queue.will_retry(session, job, services.clock())
-    # Quality first: a failed agent step is retried; the digest goes out without it
-    # only late in the day's attempts, or on the last one (it must be delivered).
-    may_fall_back = last or job.attempt >= services.config.digest_fallback_from_attempt
     digest: Digest | None = None
     if open_digest is not None:
         if open_digest.status == DigestStatus.RENDERED:
@@ -122,10 +124,10 @@ async def run_digest(
             await _set_status(services, open_digest.id, DigestStatus.ABANDONED)
             details["abandoned"] = open_digest.id
     if digest is None:
-        digest = await _start(services, ctx, info, job, start, last=last)
+        digest = await _start(services, ctx, info, job, start)
     workspace = services.workspaces_dir / f"{info.id}-digest-{digest.pending_sha[:12]}"
     try:
-        details |= await _produce(services, ctx, info, digest, workspace, job, may_fall_back)
+        details |= await _produce(services, ctx, info, digest, workspace, job)
         details["delivery"] = await _deliver_and_ack(services, info, digest, run_id)
         details["guide"] = await _update_guide_safely(services, ctx, info, digest, workspace)
     finally:
@@ -139,8 +141,6 @@ async def _start(
     info: SubInfo,
     job: Job,
     start: Position | None,
-    *,
-    last: bool = False,
 ) -> Digest:
     report = await collect(ctx, start=start)
     if report["verdict"] == "hold":
@@ -157,7 +157,7 @@ async def _start(
         if (
             unconfirmed
             and len(blocking) == 1
-            and (last or job.attempt >= UNCONFIRMED_COUNT_FROM_ATTEMPT)
+            and (job.attempt >= UNCONFIRMED_COUNT_FROM_ATTEMPT or await _is_last(services, job))
         ):
             # Git's own count stands; the digest goes out and says it was not confirmed.
             report["verdict"] = "warn"
@@ -170,7 +170,9 @@ async def _start(
             await services.admin.notify(
                 messages.admin_cross_checks(info.id, info.repo, "hold", blocking + issues)
             )
-            if job.attempt == services.config.digest_held_notice_after:
+            if job.attempt >= services.config.digest_held_notice_after and await _first_time(
+                services, job, "chat_told"
+            ):
                 await _send_chat(services, info, messages.digest_delayed(info.repo))
             raise DigestHeldError("; ".join(blocking))
     issues = list(report["checks"]["warnings"]) + list(report["limitations"])
@@ -205,13 +207,13 @@ async def _produce(
     digest: Digest,
     workspace: Path,
     job: Job,
-    may_fall_back: bool,
 ) -> dict[str, Any]:
     """Analyses, composition and rendering; returns statistics. Idempotent per digest.
 
-    A failed analysis or composition fails the attempt (the retry redoes only what
-    is missing) unless ``may_fall_back``: then the digest goes out without it and
-    says so.
+    The model is probed first. A dead model, a failed analysis or a failed
+    composition fails the attempt (the retry redoes only what is missing), unless
+    it is time to fall back (``_may_fall_back``, decided when the failure
+    happens): then the digest goes out without that step and says so.
     """
     if digest.status == DigestStatus.RENDERED:
         return {}
@@ -222,65 +224,76 @@ async def _produce(
     todo = [g for g in analysed if g.key not in analyses]
     draft = DigestDraft.model_validate(digest.draft) if digest.draft else None
     notes: list[str] = []
+    model_down = False
     if todo or (draft is None and analysed):
         model, settings, label = services.model_factory()("glm")
-        guide = await _guide_text(services, info)
-        if todo:
-            await create_workspace(ctx.mirror, digest.pending_sha, workspace)
-            run = AnalysisRun(
-                services.sandbox,  # type: ignore[arg-type]
-                workspace.name, ctx.mirror, model, settings, services.config,
-            )  # fmt: skip
-
-            async def save(group: ChangeGroup, result: GroupAnalysisResult) -> None:
-                async with services.sessions() as session, session.begin():
-                    session.add(
-                        GroupAnalysis(
-                            subscription_id=info.id,
-                            digest_id=digest.id,
-                            group_key=group.key,
-                            group_head=group.last,
-                            analysis=result.model_dump(),
-                            model=label,
+        try:
+            await check_model(model, settings, services.config)
+            if todo:
+                stats["analysis_agents"], failed = await _analyse(
+                    services, ctx, info, digest, workspace, todo, model, settings, label
+                )
+                analyses = await _analyses(services, digest, analysed)
+                if failed:
+                    if await _first_time(services, job, "admin_analysis"):
+                        await services.admin.notify(
+                            messages.admin_note(
+                                f"#{info.id} {info.repo}: không phân tích được {failed}"
+                            )
                         )
-                    )
-
-            stats["analysis_agents"], failed = await analyze_groups(run, guide, todo, save)
-            analyses = await _analyses(services, digest, analysed)
-            if failed:
-                if not may_fall_back:
-                    count = f"{len(failed)} of {len(analysed)}"
-                    await _tell_late(services, info, job, f"không phân tích được {failed[:10]}")
-                    raise RuntimeError(f"analysis failed for {count} groups: {failed[:10]}")
-                labels = [g.links(info.repo)[0].label for g in todo if g.key in failed]
-                notes.append(
-                    f"{len(failed)} thay đổi không phân tích được, chỉ được đếm "
-                    f"({', '.join(labels[:10])})"
+                    if not await _may_fall_back(services, job):
+                        await _tell_late(services, info, job)
+                        count = f"{len(failed)} of {len(analysed)}"
+                        raise RuntimeError(f"analysis failed for {count} groups: {failed[:10]}")
+            if draft is None and analyses:
+                titles = {g.key: (g.pull_request or {}).get("title", "") for g in analysed}
+                try:
+                    draft, stats["compose"] = await compose(
+                        model, settings, repo=info.repo, analyses=analyses, titles=titles,
+                        context=_context_line(digest),
+                    )  # fmt: skip
+                except Exception as exc:
+                    await check_model(model, settings, services.config)  # dead, or a bad answer?
+                    error = f"{type(exc).__name__}: {str(exc)[:300]}"
+                    if await _first_time(services, job, "admin_compose"):
+                        await services.admin.notify(
+                            messages.admin_note(
+                                f"#{info.id} {info.repo}: soạn bản tin lỗi ({error})"
+                            )
+                        )
+                    if not await _may_fall_back(services, job):
+                        await _tell_late(services, info, job)
+                        raise
+                    log.warning("digest.compose_fallback", subscription_id=info.id, error=error)
+                    draft = fallback_draft(analyses)
+                    notes.append(EDITING_FAILED)
+        except ModelDownError as exc:
+            if not await _may_fall_back(services, job):
+                await _tell_model_down(services, info, job, str(exc))
+                raise
+            model_down = True
+            await services.admin.notify(
+                messages.admin_note(
+                    f"#{info.id} {info.repo}: model không phản hồi ({exc}); "
+                    "gửi bản tin không kèm phần phân tích còn thiếu"
                 )
-                await services.admin.notify(
-                    messages.admin_note(f"#{info.id} {info.repo}: không phân tích được {failed}")
-                )
-        if draft is None and analyses:
-            titles = {g.key: (g.pull_request or {}).get("title", "") for g in analysed}
-            try:
-                draft, stats["compose"] = await compose(
-                    model, settings, repo=info.repo, analyses=analyses, titles=titles,
-                    context=_context_line(digest),
-                )  # fmt: skip
-            except Exception as exc:
-                if not may_fall_back:
-                    reason = f"soạn bản tin lỗi: {type(exc).__name__}: {str(exc)[:200]}"
-                    await _tell_late(services, info, job, reason)
-                    raise
-                error = f"{type(exc).__name__}: {str(exc)[:300]}"
-                log.warning("digest.compose_fallback", subscription_id=info.id, error=error)
+            )
+            analyses = await _analyses(services, digest, analysed)  # those finished earlier
+            if draft is None and analyses:
                 draft = fallback_draft(analyses)
-                notes.append("các dòng lấy thẳng từ phân tích từng thay đổi (bước biên tập lỗi)")
-                await services.admin.notify(
-                    messages.admin_note(f"#{info.id} {info.repo}: soạn bản tin lỗi ({error})")
-                )
+                notes.append(EDITING_FAILED)
+    unanalysed = [g for g in analysed if g.key not in analyses]
+    if unanalysed:
+        labels = ", ".join(g.links(info.repo)[0].label for g in unanalysed[:10])
+        cause = " do model phân tích không phản hồi" if model_down else ""
+        more = f" và {len(unanalysed) - 10} khác" if len(unanalysed) > 10 else ""
+        notes.insert(
+            0,
+            f"{len(unanalysed)} thay đổi chưa phân tích được{cause}, chỉ được đếm ({labels}{more})",
+        )
     draft = draft or DigestDraft(entries=[], rest=[], rest_hint="")
     view = build_view(info, digest, groups, draft, services.clock())
+    view.unanalysed = len(unanalysed)
     view.limitations += notes
     texts = render(view)
     kind = "empty" if not groups else "notable" if view.items else "quiet"
@@ -453,6 +466,7 @@ async def _update_guide(
             finish="return the updated sections",
         )
         limit = config.guide_update_timeout_seconds  # None: no limit (the default)
+        await check_model(model, settings, config)  # a dead model fails fast here
         try:
             async with asyncio.timeout(limit):
                 new_sections, changes = await update_guide(
@@ -511,13 +525,89 @@ async def _send_chat(
     raise RuntimeError("chat migrated twice")
 
 
-async def _tell_late(services: "Services", info: SubInfo, job: Job, reason: str) -> None:
-    """Tell the chat and the admin channel once that the digest is late."""
-    if job.attempt == services.config.digest_held_notice_after:
-        await services.admin.notify(
-            messages.admin_note(f"#{info.id} {info.repo}: bản tin đang thử lại ({reason})")
+async def _analyse(
+    services: "Services",
+    ctx: RepoContext,
+    info: SubInfo,
+    digest: Digest,
+    workspace: Path,
+    todo: list[ChangeGroup],
+    model: Model,
+    settings: ModelSettings,
+    label: str,
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Analyse ``todo`` (the map step), storing each analysis as it finishes."""
+    guide = await _guide_text(services, info)
+    if not await asyncio.to_thread(workspace.exists):
+        await create_workspace(ctx.mirror, digest.pending_sha, workspace)
+    run = AnalysisRun(
+        services.sandbox,  # type: ignore[arg-type]
+        workspace.name, ctx.mirror, model, settings, services.config,
+    )  # fmt: skip
+
+    async def save(group: ChangeGroup, result: GroupAnalysisResult) -> None:
+        async with services.sessions() as session, session.begin():
+            session.add(
+                GroupAnalysis(
+                    subscription_id=info.id,
+                    digest_id=digest.id,
+                    group_key=group.key,
+                    group_head=group.last,
+                    analysis=result.model_dump(),
+                    model=label,
+                )
+            )
+
+    return await analyze_groups(run, guide, todo, save)
+
+
+async def _is_last(services: "Services", job: Job) -> bool:
+    """Whether a failure now would not be retried before the next run."""
+    async with services.sessions() as session:
+        return not await queue.will_retry(session, job, services.clock())
+
+
+async def _may_fall_back(services: "Services", job: Job) -> bool:
+    """Quality first: a failed agent step is retried, and the digest goes out without
+    it only late in the day's attempts, or when no retry is left (it must arrive).
+    Decided when the failure happens, since an attempt can run for a long time."""
+    if job.attempt >= services.config.digest_fallback_from_attempt:
+        return True
+    return await _is_last(services, job)
+
+
+async def _first_time(services: "Services", job: Job, flag: str) -> bool:
+    """Set ``flag`` on the job, which keeps it across attempts; True the first time."""
+    async with services.sessions() as session, session.begin():
+        updated = await session.scalar(
+            update(Job)
+            .where(Job.id == job.id, ~Job.payload.has_key(flag))
+            .values(payload=Job.payload.op("||")(func.jsonb_build_object(flag, True)))
+            .returning(Job.id)
         )
+    return updated is not None
+
+
+async def _tell_late(services: "Services", info: SubInfo, job: Job) -> None:
+    """Tell the chat once that the digest will be late (an agent step is retried)."""
+    if job.attempt >= services.config.digest_held_notice_after and await _first_time(
+        services, job, "chat_told"
+    ):
         await _send_chat(services, info, messages.digest_late(info.repo))
+
+
+async def _tell_model_down(services: "Services", info: SubInfo, job: Job, error: str) -> None:
+    """The admin channel at once, the chat from the second attempt (a short outage
+    should not alarm anyone), each once per digest."""
+    if await _first_time(services, job, "admin_model_down"):
+        await services.admin.notify(
+            messages.admin_note(
+                f"#{info.id} {info.repo}: model phân tích không phản hồi ({error}); "
+                f"bản tin được thử lại (lần {job.attempt})"
+            )
+        )
+    if job.attempt >= 2 and await _first_time(services, job, "chat_told"):
+        await _send_chat(services, info, messages.model_down(info.repo))
 
 
 async def _analyses(

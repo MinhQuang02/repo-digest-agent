@@ -491,9 +491,12 @@ message type.
    before delivery time ([ADR 0007](adr/0007-digest-retries-and-resumable-delivery.md)):
    a failed analysis or composition is retried (the chat gets a "late" notice on
    attempt 3), and only from attempt `DIGEST_FALLBACK_FROM_ATTEMPT` (default 5) or
-   on the last attempt before the next run is a failing group only counted, or the
-   composition replaced by the analyses' own summaries; the digest says so in its
-   limitations line, so the digest always arrives.
+   when no retry is left (decided when the failure happens) is a failing group only
+   counted, or the composition replaced by the analyses' own summaries; the digest
+   says so in its limitations line, so the digest always arrives. The model is
+   probed before the agents run and after any agent failure (`MODEL_PROBE_ATTEMPTS`
+   tries, each bounded by `LLM_IDLE_TIMEOUT_SECONDS`): a dead model ends the attempt
+   at once, the admin channel is told at once and the chat from the second attempt.
 6. Messages are stored in `deliveries`, sent one by one, then the checkpoint
    advances in the same transaction that marks the digest acknowledged.
 7. Guide update with the analyses acknowledged since the current guide version:

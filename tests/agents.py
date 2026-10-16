@@ -14,6 +14,7 @@ from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.settings import ModelSettings
 
+from repo_digest.agent.models import PROBE_PROMPT
 from repo_digest.sandbox.client import SandboxClient
 from repo_digest.sandbox.server import serve
 
@@ -40,6 +41,9 @@ class ScriptedGuideModel:
         self.update_delay = 0.0  # seconds each guide-update request takes
         self.failing_groups: set[str] = set()  # group keys whose analysis always fails
         self.compose_fails = False
+        self.down = False  # every request fails, as with an unreachable endpoint
+        self.hang = False  # every request waits forever, as with a silent endpoint
+        self.before_analysis: Callable[[], object] | None = None  # runs on analysis requests
 
     def factory(self) -> Callable[[str], tuple[Model, ModelSettings, str]]:
         return lambda kind: (FunctionModel(stream_function=self.stream), {}, f"scripted {kind}")
@@ -48,6 +52,17 @@ class ScriptedGuideModel:
         self, messages: list[ModelMessage], info: AgentInfo
     ) -> AsyncIterator[str | DeltaToolCalls]:
         prompt = _prompt(messages)
+        if self.before_analysis and info.output_tools and "<change_group>" in prompt:
+            self.before_analysis()
+        if self.hang:
+            await asyncio.sleep(3600)
+        if self.down:
+            self.requests["refused"] += 1
+            raise ConnectionError("model unreachable")
+        if prompt == PROBE_PROMPT:
+            self.requests["probe"] += 1
+            yield "OK"
+            return
         if info.output_tools and "<change_group>" in prompt:
             self.requests["analysis"] += 1
             if any(f"`{key}`" in prompt for key in self.failing_groups):
