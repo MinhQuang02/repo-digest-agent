@@ -33,7 +33,11 @@ Network exposure (security groups, firewall) is managed by the operator.
 | OS + page cache | ~0.8 GiB | swap absorbs peaks |
 
 - **Disk:** the 60 GB data disk (ext4, label `repo-digest`) is mounted at
-  `/srv/repo-digest` and holds the code, Postgres and the per-subscription data.
+  `/srv/repo-digest` (`/etc/fstab` by UUID, `nofail`) and holds the code,
+  Postgres and the per-subscription data. Docker starts only once it is mounted:
+  `/etc/systemd/system/docker.service.d/repo-digest-mount.conf` sets
+  `RequiresMountsFor=/srv/repo-digest`, so the containers never start on an empty
+  directory of the system disk.
   Git mirrors dominate: (blobless mirror size) × (number of subscriptions), plus
   temporary workspaces (P0 report §1). Docker images and build cache (about
   2–3 GB) stay on the system disk under `/var/lib/docker`.
@@ -123,7 +127,26 @@ sudo docker compose --env-file ../.env restart api worker   # configuration is r
 
 Required: `GITHUB_TOKEN` (fine-grained, public repositories read-only),
 `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ADMIN_CHAT_ID`. The other keys are optional; see
-`WorkerConfig` in `src/repo_digest/config.py`.
+`WorkerConfig` in `src/repo_digest/config.py` (collection tunables:
+`MAX_CONCURRENT_CLONES`, `MAX_CONCURRENT_FETCHES`, `MIN_FREE_DISK_MB`,
+`GITHUB_CONCURRENCY`, `NOISE_MAX_FILE_KB`, `CI_GLOBS`, `TEST_GLOBS`).
+
+## Checking a subscription's collection
+
+A digest can be run on demand. Until phase P4 it is a dry run: collection and
+cross-checks only, nothing is sent or acknowledged. `--from` starts the range at
+any earlier commit instead of the checkpoint, which is how the collection was
+verified on sglang (300 commits):
+
+```bash
+cd /srv/repo-digest/app
+sudo docker compose --env-file ../.env run --rm -T migrate \
+  repo-digest-manage run-digest <id> [--from <sha>] --wait
+```
+
+The full report is stored in `runs.details`; problems also go to the admin
+channel. Mirrors live in `data/subscriptions/<id>/mirror.git`; the worker deletes
+the directory of a deleted subscription at its next hourly sweep but one.
 
 ## Database access from a workstation
 

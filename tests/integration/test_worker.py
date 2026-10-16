@@ -19,10 +19,9 @@ from repo_digest.worker import Worker
 from tests.integration.conftest import (
     ADMIN_CHAT,
     GITHUB_API,
-    HEAD,
-    REPO_JSON,
     TELEGRAM,
     Clock,
+    FakeGitHub,
     add_subscription,
     sent_texts,
     telegram_ok,
@@ -41,13 +40,11 @@ async def drain(worker: Worker) -> None:
 
 
 async def test_import_then_digest_on_cron(
-    services: Services, mock_http: respx.MockRouter, clock: Clock
+    services: Services, mock_http: respx.MockRouter, github: FakeGitHub, clock: Clock
 ) -> None:
     sub = await add_subscription(services.sessions, status=SubscriptionStatus.IMPORTING)
     async with services.sessions() as session, session.begin():
         await queue.enqueue(session, sub.id, JobKind.IMPORT, scheduled_at=clock())
-    mock_http.get(f"{GITHUB_API}/repositories/123").respond(json=REPO_JSON)
-    mock_http.get(f"{GITHUB_API}/repos/sgl-project/sglang/commits/main").respond(text=HEAD)
     mock_http.post(f"{TELEGRAM}/getChatMember").respond(
         json={"ok": True, "result": {"status": "member"}}
     )
@@ -63,6 +60,8 @@ async def test_import_then_digest_on_cron(
     assert active.next_run_at is not None
 
     clock.now = active.next_run_at + timedelta(minutes=1)  # cron time has come
+    new = github.origin.commit("feat: overnight change", {"python/new.py": "n = 1\n"})
+    github.pull_request(9, new)
     await drain(worker)
 
     async with services.sessions() as session:
@@ -71,12 +70,15 @@ async def test_import_then_digest_on_cron(
     assert [(r.kind, r.result) for r in runs] == [
         (JobKind.IMPORT, RunResult.OK),
         (JobKind.SYNC, RunResult.OK),
-        (JobKind.DIGEST, RunResult.SKIPPED),
+        (JobKind.DIGEST, RunResult.OK),
         (JobKind.SYNC, RunResult.OK),
     ]
     assert all(job.state == JobState.DONE for job in jobs)
     digest = next(job for job in jobs if job.kind == JobKind.DIGEST)
     assert digest.scheduled_at == active.next_run_at
+    report = runs[2].details
+    assert (report["verdict"], report["added"]) == ("ok", 1)
+    assert report["groups"][0]["key"] == "pr-9"
 
 
 async def test_failing_job_is_retried_then_reported(
@@ -132,3 +134,20 @@ async def test_restart_requeues_jobs_left_running(services: Services, clock: Clo
         job = await session.scalar(select(Job))
     assert job is not None
     assert job.state == JobState.QUEUED
+
+
+async def test_data_of_deleted_subscriptions_is_swept_on_the_second_pass(
+    services: Services,
+) -> None:
+    kept = await add_subscription(services.sessions)
+    root = services.data_dir / "subscriptions"
+    for name in (str(kept.id), "999"):
+        (root / name / "mirror.git").mkdir(parents=True)
+    worker = Worker(services, "test-worker")
+
+    await worker.sweep_data_dirs()
+    assert (root / "999").exists()  # a job may still be finishing for it
+    await worker.sweep_data_dirs()
+
+    assert not (root / "999").exists()
+    assert (root / str(kept.id) / "mirror.git").exists()

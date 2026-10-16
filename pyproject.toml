@@ -83,6 +83,8 @@ select = [
 [tool.ruff.lint.per-file-ignores]
 # Asserts and fake credentials are expected in tests.
 "tests/**" = ["S101", "S105", "S106"]
+# Throwaway repositories for tests are built with the git CLI.
+"tests/gitrepo.py" = ["S101", "S603", "S607"]
 # Survey and spike scripts shell out to git and print reports.
 "scripts/**" = ["S603", "S607", "T201"]
 

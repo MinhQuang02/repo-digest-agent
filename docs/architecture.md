@@ -180,6 +180,9 @@ single-branch clone without tags
   concurrent clones and fetches, skipping fetches when HEAD has not moved,
   commit-graph files, low-priority git processes and scheduled maintenance
   instead of auto-gc (details in ADR 0002).
+- Git runs with user and system configuration ignored, hooks disabled and only
+  HTTPS allowed. It needs git 2.40 or later (`check-attr --source`); the image
+  ships 2.47.
 
 ### 6.2 Activity API
 
@@ -211,9 +214,13 @@ diff according to its merge style:
   lockfiles, generated or vendored files (`git check-attr linguist-generated
   linguist-vendored`, evaluated at that commit), vendor directories, binaries
   and files above a size threshold **(P0)**.
-- Blobs are fetched lazily, and in batches, only for files whose content diff is
-  needed.
-- Diff results are immutable per SHA pair and cached.
+- Blobs are fetched in batches: for up to 100 commits, the blobs their diffs
+  need are listed from the trees (`rev-list --objects --missing=print`, which
+  never fetches) and downloaded in one request; the diffs then run locally.
+  (P0 measured about one second per commit when git fetched them per diff.)
+- Diff results are immutable per SHA pair and stored in `commit_diffs`; commits
+  that left the branch through a force-push also keep their patch (non-noise
+  files), since GitHub may garbage-collect them.
 
 ### 6.4 Pull-request grouping
 
@@ -225,9 +232,13 @@ diff according to its merge style:
 
 ### 6.5 Releases, tags and repository state
 
-- Tags: a `git ls-remote --tags` snapshot (name → SHA) on every sync; comparing
-  it with the previous snapshot reports new, deleted and moved tags.
-- Releases: REST with ETag, compared by `id`.
+- Tags: a snapshot (name → object SHA and peeled commit) from
+  `git/matching-refs/tags` with an ETag on every sync, `git ls-remote --tags` as
+  the fallback ([ADR 0012](adr/0012-tag-snapshots-over-rest-with-etag.md)).
+  Comparing it with the previous snapshot reports new, deleted and moved tags;
+  the first snapshot is the baseline and reports nothing.
+- Releases: REST with ETag, compared by `id`. Releases published before the
+  import read `base_sha` are baseline and never reported.
 - `default_branch` is re-read on every sync. The repository is tracked by
   `node_id`/`id`, and 301 redirects are followed after renames.
 
@@ -443,19 +454,24 @@ message type.
 
 ## 13. Storage
 
-**Postgres** (indicative; finalized in P1). Every subscription-scoped table
-references `subscriptions(id)` with `ON DELETE CASCADE`.
+**Postgres** (P1 and P2 tables are implemented; the others are indicative).
+Every subscription-scoped table references `subscriptions(id)` with
+`ON DELETE CASCADE`.
 
 | Table | Main columns |
 |---|---|
 | `configuration` | `key`, `value`, `updated_at` |
-| `subscriptions` | `id`, `repo_owner`, `repo_name`, `repo_id`, `repo_node_id`, `default_branch`, `chat_id`, `thread_id`, `cron`, `timezone`, `import_model`, `status`, `base_sha`, `guide_sha`, `next_run_at`, `created_at` |
+| `subscriptions` | `id`, `repo_owner`, `repo_name`, `repo_id`, `repo_node_id`, `default_branch`, `chat_id`, `thread_id`, `cron`, `timezone`, `import_model`, `status`, `base_sha`, `guide_sha`, `next_run_at`, `head_sha` and `head_observed_at` (last HEAD synced), `created_at` |
 | `jobs` | `id`, `subscription_id`, `kind` (`import` / `sync` / `digest` / `rebaseline`), `scheduled_at`, `state`, `attempt`, `locked_by`, `locked_at` |
 | `runs` | Timing, result, error, GitHub request count, LLM tokens, warnings, `pending` (`sha`, `tree`, `observed_at`) |
 | `deliveries` | `run_id`, sequence, rendered text, `message_id`, `sent_at` |
 | `checkpoints` | `subscription_id`, sequence, `sha`, `tree`, `observed_at`, `run_id`, `acked_at` |
-| `activity_events`, `tag_snapshots`, `releases` | Raw GitHub state per subscription |
-| `commit_diffs`, `commit_prs`, `group_analyses`, `guide_versions` | Derived data per subscription |
+| `activity_events` | GitHub `event_id`, type, `before`, `after`, time, `duplicate`, `removed_commits` (force-pushes) |
+| `tag_snapshots` | `tags` (name → object SHA, commit), `changes` (new, deleted, moved), `baseline`; written only when tags change |
+| `releases` | GitHub id, tag, URL, `published_at`, `first_seen_at`, `deleted_at`, `baseline` |
+| `commit_diffs` | Per commit: parents, tree, author, dates, subject, `files` (path, status, line counts, submodule, noise reason), totals, `patch` (commits that left the branch) |
+| `commit_prs` | Per commit: GitHub's additions, deletions, changed files and merged pull requests |
+| `group_analyses`, `guide_versions` | Derived data per subscription (P3, P4) |
 
 **Data directory of one subscription**
 
@@ -506,10 +522,10 @@ Each phase ends with a review before the next one starts.
 | Step 0 | Open-source project skeleton, VM inspection | `make lint test` passes; VM report and deployment proposal |
 | P0 – Survey and spike | Measure on sglang: commits per day, merge styles, PR size distribution, Activity API history length, mirror clone size and time, fetch and lazy-blob costs, snapshot time. Confirm GLM 5.3 endpoint format and tool calling. Import spike with Pydantic AI | Measurement report, default parameters, harness ADR |
 | P1 – Foundation | Config, schema + migrations, endpoints with synchronous checks, scheduler + job queue + locks, Telegram client, admin channel, Compose running on the VM | `POST` creates a subscription and sends the confirmation; jobs run on cron and time zone |
-| P2 – Collection | GitHub client, git mirror, Activity API, diffs, noise filter, PR grouping, tags and releases, snapshots | On sglang: diffs match GitHub statistics; the cross-checks run |
+| P2 – Collection | GitHub client, git mirror, Activity API, diffs, noise filter, PR grouping, tags and releases, snapshots. Until P4 the cron digest is a dry run: collection and cross-checks, stored in the run, nothing sent or acknowledged | On sglang: diffs match GitHub statistics; the cross-checks run |
 | P3 – Import and guide | Preprocessing, sandbox image and tools, guide agent, staging + single-transaction activation, `/rebaseline` | sglang guide has all 11 sections within size caps and every path exists; cron ticks during import are skipped |
 | P4 – Sync and digest | Hourly LLM-free sync; at cron time group analysis and digest composition; coverage checks; rendering and splitting; pending → send → ack; guide update; workspace cleanup | 7 days live on 2–3 repositories: cross-checks report no gaps, every digest ≤ 3 messages, the guide does not grow |
-| P5 – Operations and evaluation | Metrics, alerts, retention; evaluation set from 1–2 weeks of hand-labelled sglang pull requests | Dashboard works; "technical" classification accuracy reaches the agreed threshold |
+| P5 – Operations and evaluation | Metrics, alerts, retention; nightly `git maintenance` and the monthly mirror re-clone (ADR 0002, moved from P2); evaluation set from 1–2 weeks of hand-labelled sglang pull requests | Dashboard works; "technical" classification accuracy reaches the agreed threshold |
 
 ## 17. Risks and open questions
 

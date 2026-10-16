@@ -17,6 +17,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from repo_digest.tracking.noise import DEFAULT_CI_GLOBS, DEFAULT_TEST_GLOBS
+
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 LogFormat = Literal["json", "console"]
 
@@ -76,6 +78,15 @@ class WorkerConfig(ApiConfig):
     job_lease_minutes: int = Field(default=30, ge=1)
     heartbeat_cron: str = "0 9 * * *"
     heartbeat_timezone: str = "Asia/Ho_Chi_Minh"
+    # Collection (phase P2)
+    github_concurrency: int = Field(default=4, ge=1, le=16)
+    max_concurrent_clones: int = Field(default=1, ge=1, le=8)
+    max_concurrent_fetches: int = Field(default=2, ge=1, le=16)
+    min_free_disk_mb: int = Field(default=5120, ge=0)
+    noise_max_file_kb: int = Field(default=1024, ge=1)
+    activity_overlap_minutes: int = Field(default=10, ge=0)
+    ci_globs: str = ",".join(DEFAULT_CI_GLOBS)
+    test_globs: str = ",".join(DEFAULT_TEST_GLOBS)
 
 
 def config_from_rows[T: ApiConfig](model: type[T], rows: Mapping[str, str]) -> T:

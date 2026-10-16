@@ -6,6 +6,9 @@
     repo-digest-manage check-config       validate the worker configuration
     repo-digest-manage ensure-api-role    login role for the api service
     repo-digest-manage ensure-readonly-role  login role for browsing the data
+    repo-digest-manage run-digest ID [--from SHA] [--wait]
+                                          queue a digest (until P4: a collection dry
+                                          run) and print its report
 
 `ensure-api-role` reads the role's password from API_DATABASE_PASSWORD and its name
 from API_DATABASE_USER (default `repo_digest_api`); it creates the role or updates
@@ -17,17 +20,28 @@ same from READONLY_DATABASE_PASSWORD and READONLY_DATABASE_USER (default
 import argparse
 import asyncio
 import getpass
+import json
 import os
 import re
 import sys
+import time
+from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy import delete, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from repo_digest.config import ConfigError, WorkerConfig, get_settings, load_worker_config
+from repo_digest.scheduler.queue import enqueue
 from repo_digest.storage.db import create_engine, session_factory
-from repo_digest.storage.models import Configuration
+from repo_digest.storage.models import (
+    Configuration,
+    JobKind,
+    Run,
+    Subscription,
+    SubscriptionStatus,
+)
 
 KNOWN_KEYS = frozenset(field.upper() for field in WorkerConfig.model_fields)
 _ROLE_NAME = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
@@ -102,6 +116,74 @@ async def ensure_login_role(engine: AsyncEngine, name: str, password: str, group
     return "updated" if exists else "created"
 
 
+async def run_digest(engine: AsyncEngine, subscription_id: int, from_sha: str | None) -> int:
+    """Queue a digest job; returns its id. ``from_sha`` overrides the range start."""
+    if from_sha is not None and not re.fullmatch(r"[0-9a-f]{40}", from_sha):
+        raise UsageError("--from needs a full 40-character commit SHA")
+    async with session_factory(engine)() as session, session.begin():
+        sub = await session.get(Subscription, subscription_id)
+        if sub is None:
+            raise UsageError(f"subscription {subscription_id} not found")
+        if sub.status != SubscriptionStatus.ACTIVE:
+            raise UsageError(f"subscription {subscription_id} is {sub.status}, not active")
+        payload = {"from_sha": from_sha} if from_sha else {}
+        job_id = await enqueue(
+            session,
+            subscription_id,
+            JobKind.DIGEST,
+            scheduled_at=datetime.now(UTC),
+            payload=payload,
+        )
+    if job_id is None:
+        raise UsageError("a digest is already queued for this subscription")
+    return job_id
+
+
+async def wait_for_run(engine: AsyncEngine, job_id: int, limit: float) -> dict[str, Any]:
+    deadline = time.monotonic() + limit
+    while time.monotonic() < deadline:
+        async with session_factory(engine)() as session:
+            run = await session.scalar(
+                select(Run).where(Run.job_id == job_id, Run.finished_at.is_not(None))
+            )
+            if run is not None:
+                return {"result": run.result, "error": run.error, "details": run.details}
+        await asyncio.sleep(5)
+    raise UsageError(f"job {job_id} did not finish within {int(limit)} s")
+
+
+def summarize(report: dict[str, Any]) -> dict[str, Any]:
+    """The parts of a digest report worth printing (the full report stays in `runs`)."""
+    details = report.get("details") or {}
+    checks = details.get("checks", {})
+    return {
+        "result": report.get("result"),
+        "error": report.get("error"),
+        "verdict": details.get("verdict"),
+        "start": details.get("start"),
+        "head": details.get("head"),
+        "added": details.get("added"),
+        "removed": len(details.get("removed", [])),
+        "temporary": len(details.get("temporary", [])),
+        "groups": len(details.get("groups", [])),
+        "prefiltered": details.get("prefiltered"),
+        "tags": details.get("tags"),
+        "releases": details.get("releases"),
+        "checks": {
+            "commit_count": checks.get("commit_count"),
+            "diff_stats": {
+                k: v if k != "mismatches" else v[:10]
+                for k, v in checks.get("diff_stats", {}).items()
+            },
+            "ref_chain": checks.get("ref_chain"),
+            "pagination_overlap": checks.get("pagination_overlap"),
+            "group_coverage": checks.get("group_coverage"),
+            "warnings": checks.get("warnings"),
+        },
+        "limitations": details.get("limitations"),
+    }
+
+
 async def _run(args: argparse.Namespace) -> str:
     engine = create_engine(get_settings())
     try:
@@ -133,6 +215,12 @@ async def _run(args: argparse.Namespace) -> str:
                 name = os.environ.get("READONLY_DATABASE_USER", "repo_digest_readonly")
                 status = await ensure_login_role(engine, name, password, READONLY_GROUP)
                 return f"role {name} {status}"
+            case "run-digest":
+                job_id = await run_digest(engine, args.subscription, args.from_sha)
+                if not args.wait:
+                    return f"digest job {job_id} queued"
+                report = await wait_for_run(engine, job_id, args.timeout)
+                return json.dumps(summarize(report), indent=2, ensure_ascii=False, default=str)
             case _:
                 raise UsageError(f"unknown command {args.command}")
     finally:
@@ -146,6 +234,11 @@ def main() -> None:
         commands.add_parser(name).add_argument("key")
     for name in ("list-config", "check-config", "ensure-api-role", "ensure-readonly-role"):
         commands.add_parser(name)
+    digest = commands.add_parser("run-digest")
+    digest.add_argument("subscription", type=int)
+    digest.add_argument("--from", dest="from_sha", help="start of the range (default: checkpoint)")
+    digest.add_argument("--wait", action="store_true", help="wait for the run and print it")
+    digest.add_argument("--timeout", type=float, default=1800)
     args = parser.parse_args()
     try:
         print(asyncio.run(_run(args)))  # noqa: T201 - CLI output

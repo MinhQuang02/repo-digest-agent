@@ -6,7 +6,7 @@ the checks every change must pass, and how changes are proposed.
 ## Development setup
 
 Requirements: Python 3.12, [uv](https://docs.astral.sh/uv/), GNU make, Docker
-(for the local Postgres and sandbox stack).
+(for the local Postgres and sandbox stack), git 2.40 or later.
 
 ```bash
 make install          # uv sync --frozen + pre-commit install
@@ -35,7 +35,11 @@ large files, trailing whitespace) and a `uv.lock` consistency check.
   without the fix.
 - `tests/unit/` must not touch the network, Docker or a database. Mock HTTP with
   [respx](https://lundberg.github.io/respx/), and build throwaway git
-  repositories in `tmp_path` for git-related code.
+  repositories in `tmp_path` for git-related code (`tests/gitrepo.py`: an origin
+  served over `file://` that mirrors clone like GitHub).
+- Integration tests of the collection use `tests/integration/fakegithub.py`, a
+  GitHub API stand-in whose HEAD, comparisons, statistics and tags come from
+  that origin repository.
 - `tests/integration/` holds tests that need real services. They start a
   throwaway Postgres in Docker through testcontainers and are marked
   `integration` automatically; run them with `make test-integration`, or

@@ -34,7 +34,7 @@ releases and the independent cross-checks.
 | Content diffs | `git diff -M <a> <b> -- <paths>` |
 | File at a ref | `git show <ref>:<path>` |
 | Snapshot for code tools | `git archive <sha>` into a temporary workspace |
-| Tag snapshot | `git ls-remote --tags` |
+| Tag snapshot | `git ls-remote --tags` (since [ADR 0012](0012-tag-snapshots-over-rest-with-etag.md): REST with an ETag; `ls-remote` is the fallback and peels many tags at once) |
 
 Mirrors are never shared between subscriptions, even for the same repository:
 independence is preferred over disk savings.

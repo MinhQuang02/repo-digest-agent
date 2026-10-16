@@ -76,3 +76,20 @@ def admin_heartbeat(by_status: dict[str, int], failed_jobs_24h: int, runs_24h: i
         f"Subscription: {escape_html(statuses or 'không có')}\n"
         f"24 giờ qua: {runs_24h} lượt chạy, {failed_jobs_24h} job thất bại."
     )
+
+
+def admin_limitations(subscription_id: int, repo: str, items: list[str]) -> str:
+    lines = "\n".join(f"• {escape_html(item)}" for item in items[:10])
+    return (
+        f"⚠️ Không lấy được một phần dữ liệu của subscription #{subscription_id} "
+        f"<b>{escape_html(repo)}</b>:\n{lines}"
+    )
+
+
+def admin_cross_checks(subscription_id: int, repo: str, verdict: str, items: list[str]) -> str:
+    title = "giữ bản tin lại" if verdict == "hold" else "cảnh báo"
+    lines = "\n".join(f"• {escape_html(item)}" for item in items[:10])
+    return (
+        f"🔎 Kiểm chứng chéo ({title}) của subscription #{subscription_id} "
+        f"<b>{escape_html(repo)}</b>:\n{lines}"
+    )

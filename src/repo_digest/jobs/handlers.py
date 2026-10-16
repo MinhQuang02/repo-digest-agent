@@ -1,12 +1,15 @@
 """Job handlers.
 
-Phase P1 scope:
-- import: records ``base_sha`` and activates the subscription in one transaction
-  (checkpoint #0 + state + ``next_run_at``); building the guide arrives in P3;
-- sync: checks that the repository and the chat are still reachable, pauses the
-  subscription when they are not and resumes it when they are again; collecting
-  changes arrives in P2;
-- digest and rebaseline: placeholders until P4 and P3.
+- import: records ``base_sha``, clones the mirror, takes the tag and release
+  baselines, then activates the subscription in one transaction (checkpoint #0 +
+  state + ``next_run_at``); building the guide arrives in P3;
+- sync: checks that the repository and the chat are still reachable (pausing and
+  resuming the subscription), then runs the LLM-free collection
+  (``tracking.collect.sync_repository``);
+- digest: until phase P4, a dry run: collection from the checkpoint to HEAD with
+  every cross-check, stored in the run; nothing is sent to the chat and nothing
+  is acknowledged. Problems go to the admin channel;
+- rebaseline: placeholder until P3.
 
 A handler raising an exception fails the attempt; the worker retries the job and
 calls ``on_final_failure`` once no attempts are left.
@@ -15,6 +18,7 @@ calls ``on_final_failure`` once no attempts are left.
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import structlog
@@ -22,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from repo_digest.config import WorkerConfig
 from repo_digest.github.client import GitHubClient, Repository, RepositoryNotFoundError
+from repo_digest.gitmirror.mirror import GitLimits, Mirror
 from repo_digest.scheduler.cron import Schedule
 from repo_digest.storage.models import (
     Checkpoint,
@@ -39,12 +44,25 @@ from repo_digest.telegram.client import (
     ChatUnavailableError,
     TelegramClient,
 )
+from repo_digest.tracking.collect import (
+    Position,
+    collect,
+    ensure_mirror,
+    latest_checkpoint,
+    sync_repository,
+)
+from repo_digest.tracking.context import RepoContext
+from repo_digest.tracking.refs import sync_releases, sync_tags
 
 log = structlog.get_logger(__name__)
 
 
 def utcnow() -> datetime:
     return datetime.now(UTC)
+
+
+def github_git_url(owner: str, name: str) -> str:
+    return f"https://github.com/{owner}/{name}.git"
 
 
 @dataclass(frozen=True)
@@ -55,6 +73,33 @@ class Services:
     admin: AdminNotifier
     config: WorkerConfig
     clock: Callable[[], datetime] = utcnow
+    data_dir: Path = Path("data")
+    git_limits: GitLimits = field(default_factory=GitLimits)
+    git_url: Callable[[str, str], str] = github_git_url
+    git_protocols: str = "https"
+
+    def subscription_dir(self, subscription_id: int) -> Path:
+        return self.data_dir / "subscriptions" / str(subscription_id)
+
+    def repo_context(self, sub: Subscription) -> RepoContext:
+        mirror = Mirror(
+            self.subscription_dir(sub.id) / "mirror.git",
+            self.git_url(sub.repo_owner, sub.repo_name),
+            self.git_limits,
+            protocols=self.git_protocols,
+            min_free_bytes=self.config.min_free_disk_mb * 2**20,
+        )
+        return RepoContext(
+            subscription_id=sub.id,
+            owner=sub.repo_owner,
+            name=sub.repo_name,
+            default_branch=sub.default_branch,
+            mirror=mirror,
+            github=self.github,
+            sessions=self.sessions,
+            config=self.config,
+            clock=self.clock,
+        )
 
 
 @dataclass
@@ -74,7 +119,7 @@ async def handle(services: Services, job: Job) -> Outcome:
         case JobKind.SYNC:
             return await run_sync(services, job)
         case JobKind.DIGEST:
-            return await run_placeholder(services, job, "digest generation arrives in phase P4")
+            return await run_digest(services, job)
         case JobKind.REBASELINE:
             return await run_placeholder(services, job, "guide rebuild arrives in phase P3")
         case _:
@@ -119,7 +164,20 @@ async def run_import(services: Services, job: Job) -> Outcome:
             _apply_repository(sub, repo)
             sub.base_sha, sub.base_observed_at = head, observed_at
 
-    # 2. Phase P3 builds the project guide in staging here.
+    # 2. Mirror pinned at the base, and the tag and release baselines. Phase P3 builds
+    #    the project guide in staging here.
+    async with services.sessions() as session:
+        sub = await session.get(Subscription, job.subscription_id)
+        if sub is None or sub.status != SubscriptionStatus.IMPORTING:
+            return skipped("subscription is not importing")
+        assert sub.base_sha is not None  # noqa: S101
+        assert sub.base_observed_at is not None  # noqa: S101
+        ctx = services.repo_context(sub)
+        base = Position(sub.base_sha, sub.base_observed_at, 0)
+        base_observed_at = sub.base_observed_at
+    cloned = await ensure_mirror(ctx, base)
+    await sync_tags(ctx, now=services.clock())
+    await sync_releases(ctx, now=services.clock(), base_observed_at=base_observed_at)
 
     # 3. Activation, in one transaction: checkpoint #0 = base_sha, state, next_run_at.
     async with services.sessions() as session, session.begin():
@@ -152,7 +210,7 @@ async def run_import(services: Services, job: Job) -> Outcome:
         thread_id,
         messages.import_ready(repo_name, first_digest_at, timezone),
     )
-    return Outcome(RunResult.OK, {"base_sha": base_sha})
+    return Outcome(RunResult.OK, {"base_sha": base_sha, "cloned": cloned})
 
 
 async def run_sync(services: Services, job: Job) -> Outcome:
@@ -194,6 +252,7 @@ async def run_sync(services: Services, job: Job) -> Outcome:
             sub.chat_id = new_chat_id
         transition = _pause_or_resume(sub, problem, now)
         repo_name, subscription_id = _repo_name(sub), sub.id
+        ctx = services.repo_context(sub)
 
     for note in notes:
         await services.admin.notify(messages.admin_note(f"#{subscription_id} {repo_name}: {note}"))
@@ -202,7 +261,52 @@ async def run_sync(services: Services, job: Job) -> Outcome:
         await services.admin.notify(messages.admin_paused(subscription_id, repo_name, problem))
     elif transition == "resumed":
         await services.admin.notify(messages.admin_resumed(subscription_id, repo_name))
-    return Outcome(RunResult.OK, {"transition": transition, "problem": problem, "notes": notes})
+    details: dict[str, Any] = {"transition": transition, "problem": problem, "notes": notes}
+    # A subscription paused only because of Telegram keeps collecting (architecture §3).
+    if repository is not None and not repository.private:
+        details["collection"] = collection = await sync_repository(ctx)
+        if limitations := collection["force_pushes"]["limitations"]:
+            await services.admin.notify(
+                messages.admin_limitations(subscription_id, repo_name, limitations)
+            )
+    return Outcome(RunResult.OK, details)
+
+
+async def run_digest(services: Services, job: Job) -> Outcome:
+    """Phase P2: a dry run of the collection and cross-checks (no LLM, no message, no ack)."""
+    async with services.sessions() as session:
+        sub = await session.get(Subscription, job.subscription_id)
+        if sub is None or sub.status != SubscriptionStatus.ACTIVE:
+            return skipped("subscription is not active")
+        ctx = services.repo_context(sub)
+        repo_name = _repo_name(sub)
+    start = None
+    if from_sha := job.payload.get("from_sha"):
+        start = await _position_of(ctx, str(from_sha))
+    report = await collect(ctx, start=start)
+    issues = list(report["checks"]["warnings"]) + list(report["limitations"])
+    if report["verdict"] == "hold":
+        count = report["checks"]["commit_count"]
+        if count.get("mismatch"):
+            issues.insert(0, f"số commit lệch với GitHub: {count}")
+        coverage = report["checks"]["group_coverage"]
+        if coverage["uncovered"] or coverage["duplicated"]:
+            issues.insert(0, f"nhóm PR không phủ đúng: {coverage}")
+    if issues:
+        await services.admin.notify(
+            messages.admin_cross_checks(job.subscription_id, repo_name, report["verdict"], issues)
+        )
+    report["note"] = "dry run: digest generation and delivery arrive in phase P4"
+    return Outcome(RunResult.OK, report)
+
+
+async def _position_of(ctx: RepoContext, sha: str) -> Position:
+    """A range start for testing: any commit, seen when it was committed."""
+    await ensure_mirror(ctx, await latest_checkpoint(ctx))
+    if not await ctx.mirror.has_commit(sha):
+        await ctx.mirror.fetch(sha, "refs/digest/start")
+    info = (await ctx.mirror.commits([sha]))[sha]
+    return Position(sha, info.committed_at)
 
 
 async def run_placeholder(services: Services, job: Job, note: str) -> Outcome:

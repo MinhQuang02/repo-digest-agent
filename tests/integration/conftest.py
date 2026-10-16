@@ -19,10 +19,12 @@ from repo_digest.github.client import API_URL as GITHUB_API
 from repo_digest.github.client import GitHubClient
 from repo_digest.jobs.handlers import Services
 from repo_digest.storage.db import create_engine, session_factory
-from repo_digest.storage.models import Subscription, SubscriptionStatus
+from repo_digest.storage.models import Checkpoint, Subscription, SubscriptionStatus
 from repo_digest.telegram.admin import AdminNotifier
 from repo_digest.telegram.client import API_URL as TELEGRAM_API
 from repo_digest.telegram.client import TelegramClient
+from tests.gitrepo import Origin
+from tests.integration.fakegithub import FakeGitHub
 
 ROOT = Path(__file__).parents[2]
 BOT_TOKEN = "111:test-bot-token"
@@ -124,8 +126,25 @@ def sent_texts(router: respx.MockRouter, chat_id: int | None = None) -> list[str
 
 
 @pytest.fixture
+def origin(tmp_path: Path) -> Origin:
+    """The repository the subscription follows, served over file:// like GitHub."""
+    repo = Origin(tmp_path / "origin")
+    repo.commit("initial", {"README.md": "hello\n", "python/app.py": "print(1)\n"})
+    return repo
+
+
+@pytest.fixture
+def github(mock_http: respx.MockRouter, origin: Origin) -> FakeGitHub:
+    return FakeGitHub(mock_http, origin)
+
+
+@pytest.fixture
 async def services(
-    sessions: async_sessionmaker[AsyncSession], clock: Clock, mock_http: respx.MockRouter
+    sessions: async_sessionmaker[AsyncSession],
+    clock: Clock,
+    mock_http: respx.MockRouter,
+    origin: Origin,
+    tmp_path: Path,
 ) -> AsyncIterator[Services]:
     github = GitHubClient("github_pat_test", sleep=_no_sleep)
     telegram = TelegramClient(BOT_TOKEN, sleep=_no_sleep)
@@ -145,6 +164,9 @@ async def services(
         admin=AdminNotifier(telegram, ADMIN_CHAT),
         config=config,
         clock=clock,
+        data_dir=tmp_path / "data",
+        git_url=lambda owner, name: origin.url,
+        git_protocols="file",
     )
     await github.aclose()
     await telegram.aclose()
@@ -171,6 +193,16 @@ async def add_subscription(
     return sub
 
 
+async def add_active(
+    sessions: async_sessionmaker[AsyncSession], base: str, observed_at: datetime, **overrides: Any
+) -> Subscription:
+    """An active subscription whose checkpoint #0 is ``base``, as an import leaves it."""
+    sub = await add_subscription(sessions, base_sha=base, base_observed_at=observed_at, **overrides)
+    async with sessions() as session, session.begin():
+        session.add(Checkpoint(subscription_id=sub.id, seq=0, sha=base, observed_at=observed_at))
+    return sub
+
+
 __all__ = [
     "ADMIN_CHAT",
     "GITHUB_API",
@@ -178,6 +210,9 @@ __all__ = [
     "REPO_JSON",
     "TELEGRAM",
     "Clock",
+    "FakeGitHub",
+    "Origin",
+    "add_active",
     "add_subscription",
     "sent_texts",
     "telegram_ok",

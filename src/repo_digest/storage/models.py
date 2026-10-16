@@ -6,6 +6,7 @@ from typing import Any
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -117,6 +118,9 @@ class Subscription(Base):
     next_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_digest_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Last HEAD fetched into the mirror by a sync, and when it was read (§7, invariant 1).
+    head_sha: Mapped[str | None] = mapped_column(Text)
+    head_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = _now()
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
@@ -209,3 +213,110 @@ class Checkpoint(Base):
         BigInteger, ForeignKey("runs.id", ondelete="SET NULL")
     )
     acked_at: Mapped[datetime] = _now()
+
+
+class ActivityEvent(Base):
+    """One event of the default branch from the Activity API (pushes, force-pushes, merges)."""
+
+    __tablename__ = "activity_events"
+    __table_args__ = (
+        UniqueConstraint("subscription_id", "event_id", name="uq_activity_events_event"),
+        Index("ix_activity_events_subscription_time", "subscription_id", "occurred_at"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    subscription_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("subscriptions.id", ondelete="CASCADE")
+    )
+    event_id: Mapped[int] = mapped_column(BigInteger)
+    activity_type: Mapped[str] = mapped_column(Text)
+    ref: Mapped[str] = mapped_column(Text)
+    before: Mapped[str] = mapped_column(Text)
+    after: Mapped[str] = mapped_column(Text)
+    actor: Mapped[str | None] = mapped_column(Text)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # Same (before, after) as an earlier event: GitHub sometimes records a push twice.
+    duplicate: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Force-pushes: commits that left the branch (diffs stored); null until processed.
+    removed_commits: Mapped[list[str] | None] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = _now()
+
+
+class CommitDiff(Base):
+    """A commit and its diff against its first parent; immutable once computed."""
+
+    __tablename__ = "commit_diffs"
+
+    subscription_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("subscriptions.id", ondelete="CASCADE"), primary_key=True
+    )
+    sha: Mapped[str] = mapped_column(Text, primary_key=True)
+    parents: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    tree: Mapped[str] = mapped_column(Text)
+    author_name: Mapped[str] = mapped_column(Text)
+    author_email: Mapped[str] = mapped_column(Text)
+    authored_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    committed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    subject: Mapped[str] = mapped_column(Text)
+    # [{path, old_path, status, additions, deletions, submodule, noise}], see tracking.diffs
+    files: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    file_count: Mapped[int] = mapped_column(Integer)
+    additions: Mapped[int] = mapped_column(Integer)
+    deletions: Mapped[int] = mapped_column(Integer)
+    # Unified diff of the non-noise files, stored only for commits that left the
+    # branch (force-pushes): GitHub may garbage-collect them (architecture §6.2).
+    patch: Mapped[str | None] = mapped_column(Text)
+    source: Mapped[str] = mapped_column(Text, default="git")  # git, or api when git failed
+    computed_at: Mapped[datetime] = _now()
+
+
+class CommitFacts(Base):
+    """GitHub's statistics of a commit and the pull requests that merged it."""
+
+    __tablename__ = "commit_prs"
+
+    subscription_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("subscriptions.id", ondelete="CASCADE"), primary_key=True
+    )
+    sha: Mapped[str] = mapped_column(Text, primary_key=True)
+    additions: Mapped[int] = mapped_column(Integer)
+    deletions: Mapped[int] = mapped_column(Integer)
+    changed_files: Mapped[int | None] = mapped_column(Integer)
+    pull_requests: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    fetched_at: Mapped[datetime] = _now()
+
+
+class TagSnapshot(Base):
+    """The repository's tags when they last changed, with the changes against the previous one."""
+
+    __tablename__ = "tag_snapshots"
+    __table_args__ = (Index("ix_tag_snapshots_subscription_taken", "subscription_id", "taken_at"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    subscription_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("subscriptions.id", ondelete="CASCADE")
+    )
+    taken_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    tags: Mapped[dict[str, Any]] = mapped_column(JSONB)  # name -> {sha, commit}
+    changes: Mapped[dict[str, Any]] = mapped_column(JSONB)  # new, deleted, moved
+    baseline: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class Release(Base):
+    """A GitHub release as first seen; ``baseline`` ones existed before the subscription."""
+
+    __tablename__ = "releases"
+
+    subscription_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("subscriptions.id", ondelete="CASCADE"), primary_key=True
+    )
+    release_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    tag_name: Mapped[str] = mapped_column(Text)
+    name: Mapped[str | None] = mapped_column(Text)
+    url: Mapped[str] = mapped_column(Text)
+    draft: Mapped[bool] = mapped_column(Boolean)
+    prerelease: Mapped[bool] = mapped_column(Boolean)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    baseline: Mapped[bool] = mapped_column(Boolean, default=False)

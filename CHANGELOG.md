@@ -36,6 +36,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     pauses and resumes subscriptions on repository or chat problems. Guide
     building and digests are placeholders.
   - Docker image, `compose.yaml` (VM) and `compose.dev.yaml`; `scripts/vm-set-config.sh`.
+- Phase P2 (collection):
+  - Per-subscription blobless git mirrors with bounded clones and fetches, low
+    priority, a disk guard, batched blob downloads, diffs with renames and line
+    counts, linguist attributes and snapshots.
+  - GitHub client as the process-wide queue: shared rate-limit pause, ETags per
+    subscription, GraphQL with error retries, Activity API, comparisons, commit
+    statistics with merged pull requests, tags and releases.
+  - Hourly sync: HEAD by ETag, activity events (dedupe, pagination overlap),
+    force-pushes (removed commits fetched, pinned, diffs and patches stored, API
+    fallback), diffs and pull-request facts of new commits, tag snapshots
+    (ADR 0012) and releases.
+  - Noise filter (lockfiles, vendored, generated, binary, large files) and the
+    CI/test prefilter globs; pull-request grouping for squash, rebase and merge
+    styles plus direct pushes.
+  - Cross-checks: ref chain (fast-forward gaps only recorded), pagination
+    overlap, commit counts against the Compare API, diff statistics against
+    GitHub, group coverage; problems reported to the admin channel.
+  - The cron digest is a dry run until P4; `repo-digest-manage run-digest`.
+  - The worker removes data directories of deleted subscriptions.
 - `digest_readonly` role, `configuration_keys` view and
   `repo-digest-manage ensure-readonly-role`: read-only database access for
   operators (DataGrip, psql) without configuration values.

@@ -8,9 +8,12 @@ system problems and a daily heartbeat to the admin channel.
 
 import asyncio
 import os
+import shutil
 import signal
 import socket
+import time
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import structlog
 from sqlalchemy import func, select
@@ -18,6 +21,7 @@ from sqlalchemy import func, select
 from repo_digest import __version__
 from repo_digest.config import get_settings, load_worker_config
 from repo_digest.github.client import GitHubClient
+from repo_digest.gitmirror.mirror import GitLimits
 from repo_digest.jobs.handlers import Outcome, Services, handle, on_final_failure
 from repo_digest.logs import configure_logging
 from repo_digest.scheduler import queue
@@ -43,6 +47,8 @@ class Worker:
         self.next_heartbeat = self.heartbeat.next_after(services.clock())
         self.tasks: set[asyncio.Task[None]] = set()
         self.wake = asyncio.Event()
+        self.next_sweep = services.clock()
+        self.orphans: set[Path] = set()
 
     async def run(self, stop: asyncio.Event) -> None:
         await self.recover()
@@ -87,6 +93,23 @@ class Worker:
         if now >= self.next_heartbeat:
             await self.send_heartbeat(now)
             self.next_heartbeat = self.heartbeat.next_after(now)
+        if now >= self.next_sweep:
+            await self.sweep_data_dirs()
+            self.next_sweep = now + self.sync_interval
+
+    async def sweep_data_dirs(self) -> None:
+        """Delete data directories of deleted subscriptions, and stale temporary clones.
+
+        A directory is removed only when it was already orphaned at the previous
+        sweep, so a job still finishing for a just-deleted subscription is left alone.
+        """
+        root = self.services.data_dir / "subscriptions"
+        async with self.services.sessions() as session:
+            ids = {str(i) for i in await session.scalars(select(Subscription.id))}
+        orphans, removed = await asyncio.to_thread(_sweep, root, ids, self.orphans)
+        self.orphans = orphans
+        if removed:
+            log.info("worker.data_dirs_removed", paths=removed)
 
     async def dispatch(self) -> None:
         while len(self.tasks) < self.services.config.max_concurrent_jobs:
@@ -172,7 +195,11 @@ async def _serve() -> None:
     sessions = session_factory(engine)
     async with sessions() as session:
         config = await load_worker_config(session)
-    github = GitHubClient(config.github_token.get_secret_value(), max_wait=3600)
+    github = GitHubClient(
+        config.github_token.get_secret_value(),
+        max_wait=3600,
+        concurrency=config.github_concurrency,
+    )
     telegram = TelegramClient(config.telegram_bot_token.get_secret_value())
     services = Services(
         sessions=sessions,
@@ -180,6 +207,8 @@ async def _serve() -> None:
         telegram=telegram,
         admin=AdminNotifier(telegram, config.telegram_admin_chat_id),
         config=config,
+        data_dir=settings.data_dir,
+        git_limits=GitLimits(config.max_concurrent_clones, config.max_concurrent_fetches),
     )
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -191,6 +220,22 @@ async def _serve() -> None:
         await github.aclose()
         await telegram.aclose()
         await engine.dispose()
+
+
+def _sweep(root: Path, ids: set[str], previous: set[Path]) -> tuple[set[Path], list[str]]:
+    if not root.is_dir():
+        return set(), []
+    removed = []
+    orphans = {path for path in root.iterdir() if path.is_dir() and path.name not in ids}
+    for path in orphans & previous:
+        shutil.rmtree(path, ignore_errors=True)
+        removed.append(str(path))
+    # Clones interrupted by a crash; a live clone is younger than its one-hour limit.
+    for tmp in root.glob("*/mirror.git.tmp-*"):
+        if time.time() - tmp.stat().st_mtime > 2 * 3600:
+            shutil.rmtree(tmp, ignore_errors=True)
+            removed.append(str(tmp))
+    return orphans - previous, removed
 
 
 def main() -> None:
