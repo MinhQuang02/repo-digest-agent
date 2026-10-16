@@ -13,7 +13,7 @@ class HealthResponse(BaseModel):
     version: str
 
 
-@router.get("/healthz")
+@router.get("/healthz", summary="Liveness")
 async def healthz() -> HealthResponse:
     """Liveness probe: the process is up and serving requests."""
     return HealthResponse(status="ok", version=__version__)

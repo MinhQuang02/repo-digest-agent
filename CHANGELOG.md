@@ -54,6 +54,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the digest and reported to the admin channel.
   - A commit count GitHub cannot confirm (comparison failed) is sent from the
     third attempt with a note; a real mismatch is still never sent.
+  - API documentation for testing: an overview with the test flow, a summary,
+    description and documented errors for every endpoint, field descriptions and
+    ready-made request examples in Swagger UI (`/docs`, "Try it out" enabled).
   - Model health probe before the agents and after any agent failure: a dead model
     ends the attempt in seconds (refused) or minutes (silent); the admin channel is
     told at once, the chat from the second attempt, once per digest. Fallback is

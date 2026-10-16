@@ -6,15 +6,16 @@ chat (a confirmation message, sent inside the database transaction so a failure
 leaves nothing behind).
 """
 
-from typing import Annotated
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Response, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from repo_digest.api.schemas import (
     CheckpointOut,
+    ErrorOut,
     JobOut,
     RebaselineRequest,
     RunOut,
@@ -38,18 +39,99 @@ from repo_digest.storage.models import (
 from repo_digest.telegram import messages
 from repo_digest.telegram.client import ChatMigratedError, TelegramError
 
-router = APIRouter(prefix="/subscriptions", tags=["subscriptions"])
+router = APIRouter(prefix="/subscriptions")
 Services = Annotated[ApiServices, Depends(get_services)]
+
+
+def _errors(codes: dict[int, str]) -> dict[int | str, dict[str, Any]]:
+    """Documented error responses, all with an ``ErrorOut`` body."""
+    return {code: {"model": ErrorOut, "description": text} for code, text in codes.items()}
+
+
+NOT_FOUND = "No subscription with this id."
+CREATE_EXAMPLES = {
+    "daily": {
+        "summary": "sglang every day at 08:00 Vietnam time",
+        "value": {
+            "repo_url": "https://github.com/sgl-project/sglang",
+            "cron": "0 8 * * *",
+            "timezone": "Asia/Ho_Chi_Minh",
+            "telegram_chat_id": -1001234567890,
+        },
+    },
+    "weekdays_topic": {
+        "summary": "Weekdays at 17:30, into a forum topic",
+        "value": {
+            "repo_url": "pallets/flask",
+            "cron": "30 17 * * 1-5",
+            "timezone": "Asia/Ho_Chi_Minh",
+            "telegram_chat_id": -1001234567890,
+            "telegram_thread_id": 42,
+        },
+    },
+    "opus": {
+        "summary": "Guide written by Claude Opus instead of GLM",
+        "value": {
+            "repo_url": "https://github.com/astral-sh/uv",
+            "cron": "0 9 * * *",
+            "timezone": "Asia/Ho_Chi_Minh",
+            "telegram_chat_id": -1001234567890,
+            "import_model": "opus",
+        },
+    },
+}
+PATCH_EXAMPLES = {
+    "schedule": {
+        "summary": "Change the time",
+        "value": {"cron": "0 15 * * *", "timezone": "Asia/Ho_Chi_Minh"},
+    },
+    "chat": {"summary": "Move to another group", "value": {"telegram_chat_id": -1009876543210}},
+    "topic": {"summary": "Post into a forum topic", "value": {"telegram_thread_id": 42}},
+    "no_topic": {"summary": "Leave the forum topic", "value": {"telegram_thread_id": None}},
+}
+REBASELINE_EXAMPLES = {
+    "default": {"summary": "With the subscription's import model", "value": {}},
+    "opus": {"summary": "With Claude Opus", "value": {"model": "opus"}},
+}
 
 
 @router.post(
     "",
     status_code=status.HTTP_202_ACCEPTED,
-    responses={200: {"description": "The (repository, chat) pair already exists; unchanged"}},
+    tags=["subscriptions"],
+    summary="Create a subscription",
+    response_description="Created; the import has started (`status: importing`).",
+    responses={
+        200: {
+            "model": SubscriptionOut,
+            "description": "This repository already has a subscription for this chat; returned "
+            "unchanged.",
+        },
+        **_errors(
+            {
+                422: "Invalid input, or a check failed: repository not found or private, invalid "
+                "cron or time zone, or the bot cannot post to the chat (the message says which).",
+                502: "GitHub could not be reached.",
+            }
+        ),
+    },
 )
 async def create_subscription(
-    body: SubscriptionCreate, services: Services, response: Response
+    body: Annotated[SubscriptionCreate, Body(openapi_examples=CREATE_EXAMPLES)],
+    services: Services,
+    response: Response,
 ) -> SubscriptionOut:
+    """Start watching a repository for a Telegram group.
+
+    Checks, in order: the repository is public on GitHub; the cron expression and
+    time zone are valid; the bot can post to the chat, which **sends a confirmation
+    message to the group**. Nothing is stored if a check fails.
+
+    Then the import runs in the background: the repository is mirrored and the LLM
+    writes its project guide (10 to 30 minutes for a large repository). Poll
+    `GET /subscriptions/{id}` until `status` is `active`; the group is told when the
+    first digest comes. Cron times that fall during the import are skipped.
+    """
     try:
         owner, name = parse_repo_url(body.repo_url)
     except ValueError as exc:
@@ -110,23 +192,48 @@ async def create_subscription(
         return await _out(session, sub)
 
 
-@router.get("")
+@router.get("", tags=["subscriptions"], summary="List subscriptions")
 async def list_subscriptions(services: Services) -> list[SubscriptionOut]:
+    """Every subscription with its state, next digest, last checkpoint and last run."""
     async with services.sessions() as session:
         subs = await session.scalars(select(Subscription).order_by(Subscription.id))
         return [await _out(session, sub) for sub in subs.all()]
 
 
-@router.get("/{subscription_id}")
+@router.get(
+    "/{subscription_id}",
+    tags=["subscriptions"],
+    summary="Get a subscription",
+    responses=_errors({404: NOT_FOUND}),
+)
 async def get_subscription(subscription_id: int, services: Services) -> SubscriptionOut:
+    """State, next digest time, the last commit reported (`last_checkpoint`) and the
+    latest job run (`last_run`: an import, sync, digest or rebaseline, with its error
+    if it failed). Poll this after creating a subscription or running a digest."""
     async with services.sessions() as session:
         return await _out(session, await _get(session, subscription_id))
 
 
-@router.patch("/{subscription_id}")
+@router.patch(
+    "/{subscription_id}",
+    tags=["subscriptions"],
+    summary="Change schedule or chat",
+    responses=_errors(
+        {
+            404: NOT_FOUND,
+            409: "The new chat already has a subscription for this repository.",
+            422: "Invalid cron or time zone, or the bot cannot post to the new chat.",
+        }
+    ),
+)
 async def update_subscription(
-    subscription_id: int, body: SubscriptionPatch, services: Services
+    subscription_id: int,
+    body: Annotated[SubscriptionPatch, Body(openapi_examples=PATCH_EXAMPLES)],
+    services: Services,
 ) -> SubscriptionOut:
+    """Only the fields present change. A new schedule moves `next_run_at` (still at
+    most one digest per local day). A new chat or topic must accept a confirmation
+    message from the bot, which **is posted there**."""
     fields = body.model_fields_set
     async with services.sessions() as session:
         sub = await _get(session, subscription_id, for_update=True)
@@ -152,24 +259,61 @@ async def update_subscription(
         return await _out(session, sub)
 
 
-@router.delete("/{subscription_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/{subscription_id}",
+    tags=["subscriptions"],
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete a subscription",
+    responses=_errors({404: NOT_FOUND}),
+)
 async def delete_subscription(subscription_id: int, services: Services) -> None:
-    """Stop scheduling and delete the subscription's rows; the worker removes its files."""
+    """Stop scheduling and delete the subscription's rows; the worker removes its files
+    (mirror, guides) within two hours. Nothing is posted to the chat. Cannot be undone."""
     async with services.sessions() as session:
         await session.delete(await _get(session, subscription_id, for_update=True))
         await session.commit()
 
 
-@router.post("/{subscription_id}/run", status_code=status.HTTP_202_ACCEPTED)
+@router.post(
+    "/{subscription_id}/run",
+    status_code=status.HTTP_202_ACCEPTED,
+    tags=["actions"],
+    summary="Run a digest now",
+    response_description="The queued digest job (the one already queued, if any).",
+    responses=_errors(
+        {
+            404: NOT_FOUND,
+            409: "The subscription is not `active` (still importing, paused or failed).",
+        }
+    ),
+)
 async def run_digest_now(subscription_id: int, services: Services) -> JobOut:
-    """For testing: queue a digest right away."""
+    """For testing: queue a digest right away instead of waiting for the cron time.
+
+    It covers everything since the last digest and **is posted to the group** like a
+    scheduled one. The worker starts it within a minute; the LLM analysis takes a few
+    minutes (more on a busy day). Follow it with `GET /subscriptions/{id}`
+    (`last_run`, then `last_checkpoint`)."""
     return await _queue(services, subscription_id, JobKind.DIGEST, SubscriptionStatus.ACTIVE)
 
 
-@router.post("/{subscription_id}/rebaseline", status_code=status.HTTP_202_ACCEPTED)
+@router.post(
+    "/{subscription_id}/rebaseline",
+    status_code=status.HTTP_202_ACCEPTED,
+    tags=["actions"],
+    summary="Rebuild the project guide",
+    response_description="The queued rebaseline job.",
+    responses=_errors({404: NOT_FOUND, 409: "The subscription is not `active`."}),
+)
 async def rebaseline(
-    subscription_id: int, services: Services, body: RebaselineRequest | None = None
+    subscription_id: int,
+    services: Services,
+    body: Annotated[RebaselineRequest | None, Body(openapi_examples=REBASELINE_EXAMPLES)] = None,
 ) -> JobOut:
+    """Write the project guide again from scratch, at the last reported commit, and
+    switch to it in one step (10 to 30 minutes). Useful when the guide drifted after many
+    updates, or to have it written by another model. Digests wait while it runs; the
+    admin channel is told when it is done."""
     model = body.model if body else None
     return await _queue(
         services,
@@ -180,9 +324,18 @@ async def rebaseline(
     )
 
 
-@router.post("/{subscription_id}/retry", status_code=status.HTTP_202_ACCEPTED)
+@router.post(
+    "/{subscription_id}/retry",
+    status_code=status.HTTP_202_ACCEPTED,
+    tags=["actions"],
+    summary="Retry a failed import",
+    response_description="The queued import job; `status` is `importing` again.",
+    responses=_errors({404: NOT_FOUND, 409: "The subscription is not `failed`."}),
+)
 async def retry_import(subscription_id: int, services: Services) -> JobOut:
-    """Retry a failed import; results already staged are reused."""
+    """Run the import again after it failed (`status: failed`, reason in
+    `status_reason`). Work already done (the guide sections already written) is
+    reused, not redone."""
     return await _queue(services, subscription_id, JobKind.IMPORT, SubscriptionStatus.FAILED)
 
 

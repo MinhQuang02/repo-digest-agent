@@ -99,6 +99,11 @@ are set, never their values.
 
 ## API
 
+Interactive documentation with ready-made request examples ("Try it out") is
+served by the API itself: Swagger UI at `http://<host>:8000/docs`, ReDoc at
+`/redoc`, the OpenAPI document at `/openapi.json` (importable into Postman or
+Insomnia).
+
 | Method | Path | Purpose |
 |---|---|---|
 | `POST` | `/subscriptions` | Create a subscription (`202`, state `IMPORTING`) |

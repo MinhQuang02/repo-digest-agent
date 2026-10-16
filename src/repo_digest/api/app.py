@@ -14,6 +14,45 @@ from repo_digest.telegram.client import TelegramClient
 # Synchronous checks run inside an HTTP request: never wait long on rate limits.
 CHECK_MAX_WAIT_SECONDS = 10.0
 
+DESCRIPTION = """\
+Watches public GitHub repositories and posts a Vietnamese digest of the technical
+changes on each one's default branch to a Telegram group, on a cron schedule.
+One **subscription** is one (repository, group) pair with its own schedule.
+
+### Trying it out
+
+1. Add the bot to a Telegram group and get the group's chat id (a negative number).
+2. `POST /subscriptions` with the repository, schedule and chat id. The bot posts a
+   confirmation to the group and the import starts (`status: importing`, 10 to 30 minutes
+   for a large repository).
+3. `GET /subscriptions/{id}` until `status` is `active`; `next_run_at` is the first
+   digest.
+4. `POST /subscriptions/{id}/run` to get a digest now rather than at the cron time,
+   then `GET /subscriptions/{id}` to follow it (`last_run`, `last_checkpoint`).
+
+Click an endpoint, then **Try it out**: the request bodies have ready-made examples.
+
+### Good to know
+
+- Creating, moving and running **post real messages** to Telegram; `run` and
+  `rebaseline` call the LLM.
+- Times are UTC (ISO 8601). Errors are `{"detail": "…"}` saying what was wrong.
+- No authentication: keep the API on a trusted network.
+"""
+
+TAGS = [
+    {"name": "subscriptions", "description": "Create, inspect, change and delete subscriptions."},
+    {"name": "actions", "description": "Jobs on demand: a digest now, a new guide, a retry."},
+    {"name": "health", "description": "Liveness."},
+]
+
+SWAGGER_UI = {
+    "tryItOutEnabled": True,  # request forms open, ready to send
+    "displayRequestDuration": True,
+    "defaultModelsExpandDepth": 0,  # schemas are shown with each endpoint
+    "docExpansion": "list",
+}
+
 
 def create_app(services: ApiServices | None = None) -> FastAPI:
     """Build the app; tests pass prepared `services`, production builds them at startup."""
@@ -45,7 +84,14 @@ def create_app(services: ApiServices | None = None) -> FastAPI:
             await built.aclose()
             await engine.dispose()
 
-    app = FastAPI(title="Repo Digest Agent", version=__version__, lifespan=lifespan)
+    app = FastAPI(
+        title="Repo Digest Agent",
+        version=__version__,
+        description=DESCRIPTION,
+        openapi_tags=TAGS,
+        swagger_ui_parameters=SWAGGER_UI,
+        lifespan=lifespan,
+    )
     app.include_router(health.router)
     app.include_router(subscriptions.router)
     return app
