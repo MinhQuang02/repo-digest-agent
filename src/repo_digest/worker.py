@@ -23,6 +23,7 @@ from repo_digest.config import get_settings, load_worker_config
 from repo_digest.github.client import GitHubClient
 from repo_digest.gitmirror.mirror import GitLimits
 from repo_digest.jobs.handlers import Outcome, Services, handle, on_final_failure
+from repo_digest.jobs.live import GRACE_SECONDS, MARKER
 from repo_digest.logs import configure_logging
 from repo_digest.sandbox.client import SandboxClient
 from repo_digest.scheduler import queue
@@ -106,9 +107,13 @@ class Worker:
         """
         root = self.services.data_dir / "subscriptions"
         async with self.services.sessions() as session:
-            ids = {str(i) for i in await session.scalars(select(Subscription.id))}
+            rows = (
+                await session.execute(select(Subscription.id, Subscription.live_snapshot))
+            ).all()
+        ids = {str(i) for i, _ in rows}
+        live = {str(snapshot["name"]) for _, snapshot in rows if snapshot}
         orphans, removed = await asyncio.to_thread(
-            _sweep, root, ids, self.orphans, self.services.workspaces_dir
+            _sweep, root, ids, self.orphans, self.services.workspaces_dir, live
         )
         self.orphans = orphans
         if removed:
@@ -233,13 +238,21 @@ async def _serve() -> None:
 
 
 def _sweep(
-    root: Path, ids: set[str], previous: set[Path], workspaces: Path
+    root: Path,
+    ids: set[str],
+    previous: set[Path],
+    workspaces: Path,
+    live: frozenset[str] | set[str] = frozenset(),
 ) -> tuple[set[Path], list[str]]:
     removed = []
-    # Workspaces left by a crash; a live one belongs to a run far shorter than this.
+    # Workspaces left by a crash; one in use belongs to a run far shorter than this. The
+    # chat agent's current live snapshots stay; retired ones go after their grace period.
     if workspaces.is_dir():
         for workspace in workspaces.iterdir():
-            if time.time() - workspace.stat().st_mtime > 12 * 3600:
+            if workspace.name in live:
+                continue
+            limit = GRACE_SECONDS if MARKER in workspace.name else 12 * 3600
+            if time.time() - workspace.stat().st_mtime > limit:
                 shutil.rmtree(workspace, ignore_errors=True)
                 removed.append(str(workspace))
     if not root.is_dir():

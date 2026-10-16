@@ -36,6 +36,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     pauses and resumes subscriptions on repository or chat problems. Guide
     building and digests are placeholders.
   - Docker image, `compose.yaml` (VM) and `compose.dev.yaml`; `scripts/vm-set-config.sh`.
+- Phase C (chat agent, built during the P4 run; ADR 0014–0017):
+  - `chat` Compose service (`python -m repo_digest.chat`): Telegram long polling
+    with a stored offset, only messages that address the bot (mention, text
+    mention, command, reply to the bot) handled and stored, welcome when added to a
+    group, a fixed reply in groups without subscriptions, supergroup upgrades,
+    `CHAT_ONLY_CHATS` for local runs.
+  - Questions: per-group FIFO queues, global concurrency, a placeholder reply that
+    shows the activity, the answer as a reply that mentions the asker, a time limit
+    from arrival (`CHAT_ANSWER_TIMEOUT_SECONDS`, 600 s), stale questions after an
+    outage, a busy cap, retries with a model probe, crash recovery without double
+    answers, admin notes once per kind and hour.
+  - GLM agent with 22 read-only tools: schedule and digest status, digests, change
+    analyses, pending changes, project guide, code on the live snapshot, git history
+    (read-only mirror, GitHub fallback), blame, live GitHub (search, issues, pull
+    requests, lists, files, commits), the group's history; per-question tool and
+    GitHub budgets and a quota reserve for the sync.
+  - Cache-friendly prompt (system prompt, group cards, summary and verbatim turns,
+    then the new turn); per-group memory with GLM compaction and member profiles;
+    `/memory`, `/forget`, `/forget_me`; retention of raw messages (90 days).
+  - Answers checked (empty, HTML, cut off, length, three messages) and rendered from
+    a markdown subset, links only to the group's repositories.
+  - Commands `/help`, `/repos`, `/status`, `/subscribe`, `/unsubscribe` (with
+    confirmation), `/schedule`, `/run`, `/rebaseline`, `/retry`: admins only for
+    writes, through the HTTP API.
+  - Per-chat authorization: scope from the update, row-level security for the
+    `digest_chat` role (`repo-digest-manage ensure-chat-role`,
+    `CHAT_DATABASE_PASSWORD`), permissive policies for the api and read-only roles.
+  - Live snapshots: the worker keeps a workspace of the synced HEAD
+    (`subscriptions.live_snapshot`) after each sync and import; the sweep keeps it.
+  - Telegram client: updates, replies, edits, chat actions, member status, commands
+    menu, webhook removal. GitHub client: generic reads and remaining quota.
+  - `LlmConfig` shared by the worker and `ChatConfig`; chat keys re-read every minute.
 - Phase P4 (digests):
   - Digest pipeline: resumable digests with a fixed `pending`, held on blocking
     cross-checks (delay notice to the chat from the third attempt), group

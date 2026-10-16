@@ -1,6 +1,7 @@
 # Production stack on the VM (see docs/deployment.md). Variables come from
 # /srv/repo-digest/.env through `docker compose --env-file`:
 #   POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB, API_DATABASE_PASSWORD (URL-safe),
+#   CHAT_DATABASE_PASSWORD (URL-safe; the chat service's role, ADR 0016),
 #   optional: READONLY_DATABASE_PASSWORD, DATA_ROOT, API_BIND, API_PORT,
 #   POSTGRES_HOST_PORT, LOG_LEVEL.
 name: repo-digest
@@ -41,10 +42,13 @@ services:
     command:
       - sh
       - -c
-      - alembic upgrade head && repo-digest-manage ensure-api-role && repo-digest-manage ensure-readonly-role
+      - >-
+        alembic upgrade head && repo-digest-manage ensure-api-role
+        && repo-digest-manage ensure-chat-role && repo-digest-manage ensure-readonly-role
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       API_DATABASE_PASSWORD: ${API_DATABASE_PASSWORD:?}
+      CHAT_DATABASE_PASSWORD: ${CHAT_DATABASE_PASSWORD:-}
       READONLY_DATABASE_PASSWORD: ${READONLY_DATABASE_PASSWORD:-}
       LOG_FORMAT: json
     depends_on:
@@ -88,6 +92,30 @@ services:
       sandbox: {condition: service_started}
     stop_grace_period: 90s
     mem_limit: 1536m
+
+  # The chat agent (ADR 0014): Telegram long polling, questions and commands. Its
+  # role sees one chat's rows at a time (ADR 0016); data/ is mounted read-only; writes
+  # to subscriptions go through the api. Only one process may poll the bot token.
+  chat:
+    <<: *app
+    command: ["python", "-m", "repo_digest.chat"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://repo_digest_chat:${CHAT_DATABASE_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      DATA_DIR: /data
+      SANDBOX_SOCKET: /run/sandbox/sandbox.sock
+      CHAT_API_URL: http://api:8000
+      PYDANTIC_AI_NO_BANNER: "1"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: json
+    volumes:
+      - ${DATA_ROOT:-/srv/repo-digest}/data:/data:ro
+      - sandbox-socket:/run/sandbox
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      api: {condition: service_started}
+      sandbox: {condition: service_started}
+    stop_grace_period: 30s
+    mem_limit: 512m
 
   # Read-only code tools for the agents (ADR 0004): no network, no credentials, no
   # writes; it sees only the workspaces (snapshots), read-only.

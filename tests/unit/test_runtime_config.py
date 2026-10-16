@@ -1,6 +1,6 @@
 import pytest
 
-from repo_digest.config import ApiConfig, ConfigError, WorkerConfig, config_from_rows
+from repo_digest.config import ApiConfig, ChatConfig, ConfigError, WorkerConfig, config_from_rows
 
 ROWS = {
     "GITHUB_TOKEN": "github_pat_secret",
@@ -57,3 +57,22 @@ def test_secrets_do_not_appear_in_repr() -> None:
 
     assert "telegram-secret" not in repr(config)
     assert "glm-secret" not in repr(config)
+
+
+def test_chat_configuration_defaults_and_its_github_token() -> None:
+    rows = {"TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_ADMIN_CHAT_ID": "-5", "GITHUB_TOKEN": "gh"}
+    config = config_from_rows(ChatConfig, rows)
+
+    assert config.chat_answer_timeout_seconds == 600
+    assert (config.chat_concurrency, config.chat_max_queued_per_chat) == (3, 20)
+    assert config.chat_enabled
+    assert config.question_github_token is not None
+    assert config.question_github_token.get_secret_value() == "gh"
+    own = config_from_rows(
+        ChatConfig, rows | {"CHAT_GITHUB_TOKEN": "chat", "CHAT_ENABLED": "false"}
+    )
+    assert own.question_github_token is not None
+    assert own.question_github_token.get_secret_value() == "chat"
+    assert not own.chat_enabled
+    with pytest.raises(ConfigError, match="CHAT_ANSWER_TIMEOUT_SECONDS"):
+        config_from_rows(ChatConfig, rows | {"CHAT_ANSWER_TIMEOUT_SECONDS": "0"})

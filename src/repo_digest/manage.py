@@ -3,8 +3,9 @@
     repo-digest-manage set-config KEY     value from stdin, or a hidden prompt
     repo-digest-manage unset-config KEY
     repo-digest-manage list-config        keys and update times only
-    repo-digest-manage check-config       validate the worker configuration
+    repo-digest-manage check-config       validate the worker and chat configuration
     repo-digest-manage ensure-api-role    login role for the api service
+    repo-digest-manage ensure-chat-role   login role for the chat service
     repo-digest-manage ensure-readonly-role  login role for browsing the data
     repo-digest-manage run-digest ID [--from SHA] [--wait]
                                           queue a digest now and print its outcome
@@ -14,6 +15,9 @@ from API_DATABASE_USER (default `repo_digest_api`); it creates the role or updat
 its password, and makes it a member of `digest_api`. `ensure-readonly-role` does the
 same from READONLY_DATABASE_PASSWORD and READONLY_DATABASE_USER (default
 `repo_digest_readonly`) for `digest_readonly`, and skips when no password is set.
+`ensure-chat-role` does the same from CHAT_DATABASE_PASSWORD and CHAT_DATABASE_USER
+(default `repo_digest_chat`) for `digest_chat` (row-level security, ADR 0016), and
+also skips when no password is set.
 """
 
 import argparse
@@ -31,7 +35,14 @@ from sqlalchemy import delete, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from repo_digest.config import ConfigError, WorkerConfig, get_settings, load_worker_config
+from repo_digest.config import (
+    ChatConfig,
+    ConfigError,
+    WorkerConfig,
+    get_settings,
+    load_chat_config,
+    load_worker_config,
+)
 from repo_digest.scheduler.queue import enqueue
 from repo_digest.storage.db import create_engine, session_factory
 from repo_digest.storage.models import (
@@ -44,10 +55,13 @@ from repo_digest.storage.models import (
     SubscriptionStatus,
 )
 
-KNOWN_KEYS = frozenset(field.upper() for field in WorkerConfig.model_fields)
+KNOWN_KEYS = frozenset(
+    field.upper() for model in (WorkerConfig, ChatConfig) for field in model.model_fields
+)
 _ROLE_NAME = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 API_GROUP = "digest_api"
 READONLY_GROUP = "digest_readonly"
+CHAT_GROUP = "digest_chat"
 
 
 class UsageError(Exception):
@@ -96,7 +110,7 @@ async def ensure_login_role(engine: AsyncEngine, name: str, password: str, group
     """Create or update a login role in `group`. Quoting is done by Postgres `format()`."""
     if not _ROLE_NAME.match(name):
         raise UsageError(f"invalid role name {name!r}")
-    if group not in (API_GROUP, READONLY_GROUP):
+    if group not in (API_GROUP, READONLY_GROUP, CHAT_GROUP):
         raise UsageError(f"unknown group role {group!r}")
     async with engine.begin() as conn:
         exists = await conn.scalar(text("SELECT 1 FROM pg_roles WHERE rolname = :n"), {"n": name})
@@ -232,6 +246,7 @@ async def _run(args: argparse.Namespace) -> str:
             case "check-config":
                 async with session_factory(engine)() as session:
                     await load_worker_config(session)
+                    await load_chat_config(session, view="configuration")
                 return "configuration OK"
             case "ensure-api-role":
                 password = os.environ.get("API_DATABASE_PASSWORD", "")
@@ -246,6 +261,12 @@ async def _run(args: argparse.Namespace) -> str:
                 name = os.environ.get("READONLY_DATABASE_USER", "repo_digest_readonly")
                 status = await ensure_login_role(engine, name, password, READONLY_GROUP)
                 return f"role {name} {status}"
+            case "ensure-chat-role":
+                password = os.environ.get("CHAT_DATABASE_PASSWORD", "")
+                if not password:
+                    return "CHAT_DATABASE_PASSWORD is not set; chat role skipped"
+                name = os.environ.get("CHAT_DATABASE_USER", "repo_digest_chat")
+                return f"role {name} {await ensure_login_role(engine, name, password, CHAT_GROUP)}"
             case "run-digest":
                 job_id = await run_digest(engine, args.subscription, args.from_sha)
                 if not args.wait:
@@ -263,7 +284,13 @@ def main() -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("set-config", "unset-config"):
         commands.add_parser(name).add_argument("key")
-    for name in ("list-config", "check-config", "ensure-api-role", "ensure-readonly-role"):
+    for name in (
+        "list-config",
+        "check-config",
+        "ensure-api-role",
+        "ensure-chat-role",
+        "ensure-readonly-role",
+    ):
         commands.add_parser(name)
     digest = commands.add_parser("run-digest")
     digest.add_argument("subscription", type=int)

@@ -6,7 +6,8 @@
   state + ``next_run_at``);
 - sync: checks that the repository and the chat are still reachable (pausing and
   resuming the subscription), then runs the LLM-free collection
-  (``tracking.collect.sync_repository``);
+  (``tracking.collect.sync_repository``) and refreshes the live snapshot of the
+  synced HEAD that the chat agent reads (``jobs.live``, ADR 0017);
 - digest: collection, group analyses, composition, delivery and ack, then the
   guide update (``digest.pipeline``);
 - rebaseline: builds a new guide at the checkpoint SHA in staging (ADR 0009) and
@@ -34,6 +35,7 @@ from repo_digest.github.client import GitHubClient, Repository, RepositoryNotFou
 from repo_digest.gitmirror.mirror import GitLimits, Mirror
 from repo_digest.guide.builder import GuideRequest, GuideResult, ModelFactory, build_guide
 from repo_digest.guide.store import write_version
+from repo_digest.jobs.live import refresh_live_snapshot
 from repo_digest.sandbox.client import SandboxClient
 from repo_digest.scheduler.cron import Schedule
 from repo_digest.storage.models import (
@@ -228,6 +230,7 @@ async def run_import(services: Services, job: Job) -> Outcome:
         )
     log.info("import.activated", subscription_id=job.subscription_id, base_sha=base_sha)
     await asyncio.to_thread(shutil.rmtree, staging, True)
+    live = await refresh_live_snapshot(services, ctx, base_sha)
     await _notify_chat(
         services,
         job.subscription_id,
@@ -237,7 +240,13 @@ async def run_import(services: Services, job: Job) -> Outcome:
     )
     return Outcome(
         RunResult.OK,
-        {"base_sha": base_sha, "cloned": cloned, "guide": guide.summary(), "guide_path": path},
+        {
+            "base_sha": base_sha,
+            "cloned": cloned,
+            "guide": guide.summary(),
+            "guide_path": path,
+            "live_snapshot": live,
+        },
     )
 
 
@@ -390,6 +399,7 @@ async def run_sync(services: Services, job: Job) -> Outcome:
     # A subscription paused only because of Telegram keeps collecting (architecture §3).
     if repository is not None and not repository.private:
         details["collection"] = collection = await sync_repository(ctx)
+        details["live_snapshot"] = await refresh_live_snapshot(services, ctx, collection["head"])
         if limitations := collection["force_pushes"]["limitations"]:
             await services.admin.notify(
                 messages.admin_limitations(subscription_id, repo_name, limitations)

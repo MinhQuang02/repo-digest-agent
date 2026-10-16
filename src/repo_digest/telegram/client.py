@@ -6,7 +6,7 @@ the HTTP client's request logging off.
 """
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 import httpx
@@ -15,6 +15,7 @@ import structlog
 API_URL = "https://api.telegram.org"
 # Bot statuses in a chat that allow it to post.
 MEMBER_STATUSES = frozenset({"creator", "administrator", "member"})
+ADMIN_STATUSES = frozenset({"creator", "administrator"})
 # Descriptions Telegram returns when the bot can no longer post to a chat.
 _UNAVAILABLE = (
     "chat not found",
@@ -72,37 +73,119 @@ class TelegramClient:
     async def aclose(self) -> None:
         await self._http.aclose()
 
+    async def get_me(self) -> dict[str, Any]:
+        me: dict[str, Any] = await self._call("getMe", {})
+        self._bot_id = int(me["id"])
+        return me
+
     async def bot_id(self) -> int:
         if self._bot_id is None:
-            me = await self._call("getMe", {})
-            self._bot_id = int(me["id"])
+            await self.get_me()
+        assert self._bot_id is not None  # noqa: S101
         return self._bot_id
 
-    async def send_message(self, chat_id: int, text: str, *, thread_id: int | None = None) -> int:
-        """Send an HTML message; returns its message_id."""
+    async def send_message(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        thread_id: int | None = None,
+        reply_to: int | None = None,
+        html: bool = True,
+    ) -> int:
+        """Send a message (HTML unless ``html`` is false); returns its message_id.
+
+        ``reply_to`` makes it a reply; it is still sent if that message is gone.
+        """
         payload: dict[str, Any] = {
             "chat_id": chat_id,
             "text": text,
-            "parse_mode": "HTML",
             "link_preview_options": {"is_disabled": True},
         }
+        if html:
+            payload["parse_mode"] = "HTML"
         if thread_id is not None:
             payload["message_thread_id"] = thread_id
+        if reply_to is not None:
+            payload["reply_parameters"] = {
+                "message_id": reply_to,
+                "allow_sending_without_reply": True,
+            }
         result = await self._call("sendMessage", payload)
         return int(result["message_id"])
 
+    async def edit_message_text(
+        self, chat_id: int, message_id: int, text: str, *, html: bool = True
+    ) -> None:
+        """Replace a message's text; an unchanged text is not an error."""
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+            "link_preview_options": {"is_disabled": True},
+        }
+        if html:
+            payload["parse_mode"] = "HTML"
+        try:
+            await self._call("editMessageText", payload)
+        except TelegramError as exc:
+            if "message is not modified" not in exc.description:
+                raise
+
+    async def send_chat_action(
+        self, chat_id: int, action: str = "typing", *, thread_id: int | None = None
+    ) -> None:
+        payload: dict[str, Any] = {"chat_id": chat_id, "action": action}
+        if thread_id is not None:
+            payload["message_thread_id"] = thread_id
+        await self._call("sendChatAction", payload)
+
+    async def get_updates(
+        self, offset: int | None, *, wait: int = 50, allowed_updates: Sequence[str] = ()
+    ) -> list[dict[str, Any]]:
+        """Long polling: waits up to ``wait`` seconds for updates after ``offset``."""
+        payload: dict[str, Any] = {"timeout": wait, "allowed_updates": list(allowed_updates)}
+        if offset is not None:
+            payload["offset"] = offset
+        updates: list[dict[str, Any]] = await self._call(
+            "getUpdates", payload, http_timeout=wait + 20.0
+        )
+        return updates
+
+    async def delete_webhook(self) -> None:
+        """Long polling only works without a webhook; pending updates are kept."""
+        await self._call("deleteWebhook", {"drop_pending_updates": False})
+
+    async def set_my_commands(
+        self, commands: Sequence[tuple[str, str]], *, scope: str = "all_group_chats"
+    ) -> None:
+        await self._call(
+            "setMyCommands",
+            {
+                "commands": [{"command": c, "description": d} for c, d in commands],
+                "scope": {"type": scope},
+            },
+        )
+
     async def bot_status(self, chat_id: int) -> str:
         """The bot's membership status in a chat, without posting anything."""
-        result = await self._call(
-            "getChatMember", {"chat_id": chat_id, "user_id": await self.bot_id()}
-        )
+        return await self.member_status(chat_id, await self.bot_id())
+
+    async def member_status(self, chat_id: int, user_id: int) -> str:
+        """A user's status in a chat: creator, administrator, member, restricted, left, kicked."""
+        result = await self._call("getChatMember", {"chat_id": chat_id, "user_id": user_id})
         return str(result["status"])
 
-    async def _call(self, method: str, payload: dict[str, Any]) -> Any:
+    async def _call(
+        self, method: str, payload: dict[str, Any], *, http_timeout: float | None = None
+    ) -> Any:
+        request_timeout: Any = httpx.USE_CLIENT_DEFAULT if http_timeout is None else http_timeout
         for attempt in range(1, self._max_attempts + 1):
             last = attempt == self._max_attempts
             try:
-                response = await self._http.post(f"{self._base}/{method}", json=payload)
+                response = await self._http.post(
+                    f"{self._base}/{method}", json=payload, timeout=request_timeout
+                )
                 body = response.json()
             except (httpx.TransportError, ValueError) as exc:
                 if last:

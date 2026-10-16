@@ -1,0 +1,214 @@
+"""The chat agent's run (plan §8.6, §8.7).
+
+- GLM through the harness of ADR 0010: streamed requests with the idle timeout,
+  runaway responses retried alone, per-response logs, old tool outputs stubbed.
+- The tools are read-only and bound to the group's scope (``chat.tools``).
+- The answer is checked before it is accepted: not empty, no HTML, not cut off,
+  within ``CHAT_MAX_ANSWER_CHARS`` unless the asker wants detail, and always within
+  three Telegram messages. A failing answer is sent back to be rewritten, never cut.
+- A failed run is run again while time remains, after a model probe: a dead model
+  ends the question at once (``ModelDownError``). The caller bounds everything by
+  the question's deadline.
+"""
+
+import asyncio
+import re
+from collections.abc import AsyncIterable, Callable
+from dataclasses import dataclass
+from typing import Any
+
+import structlog
+from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
+from pydantic_ai.capabilities import ProcessHistory
+from pydantic_ai.messages import ModelMessage, PartStartEvent, TextPart
+from pydantic_ai.settings import ModelSettings
+
+from repo_digest.agent.harness import ResponseLogger, trim_old_tool_results
+from repo_digest.agent.models import ModelDownError, probe_model
+from repo_digest.chat import messages
+from repo_digest.chat.deps import ChatDeps
+from repo_digest.chat.prompt import SYSTEM_PROMPT
+from repo_digest.chat.render import MAX_MESSAGES, LinkPolicy, render_answer
+from repo_digest.chat.runtime import ChatRuntime
+from repo_digest.chat.scope import ChatScope
+from repo_digest.chat.tools import TOOLS
+from repo_digest.digest.text import looks_cut
+
+log = structlog.get_logger(__name__)
+
+RUNS = 3
+MIN_RETRY_SECONDS = 30.0  # left before the deadline for another run to be worth it
+_FENCED = re.compile(r"```.*?(```|\Z)", re.DOTALL)
+_HTML = re.compile(
+    r"</?(b|i|u|s|a|code|pre|br|p|div|span|table|tr|td|th|ul|ol|li|h[1-6]|blockquote)\b[^>]*>",
+    re.IGNORECASE,
+)
+_DETAIL = re.compile(
+    r"chi tiết|cụ thể|đầy đủ|kỹ|liệt kê|tất cả|từng bước|toàn bộ|"
+    r"\b(detail|detailed|in depth|full|complete|list all|step by step|everything)\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class Question:
+    """What one run needs, assembled by the service from the database."""
+
+    scope: ChatScope
+    timezone: str
+    label: str
+    prompt: str
+    history: list[ModelMessage]
+    prefix_chars: int  # length of the asker's mention in front of the answer
+    detailed: bool
+
+
+@dataclass
+class Answer:
+    text: str
+    focus: str | None
+    stats: dict[str, Any]
+
+
+def wants_detail(question: str) -> bool:
+    return bool(_DETAIL.search(question))
+
+
+async def answer(
+    runtime: ChatRuntime,
+    question: Question,
+    *,
+    deadline: float,
+    activity: Callable[[str], None],
+) -> Answer:
+    """The validated answer; raises ``ModelDownError`` for a dead model."""
+    config = runtime.settings
+    model, settings, label = runtime.model_factory()("glm")
+    settings = _with_thinking(settings, config.chat_thinking_budget, config.glm_api_format)
+    deps = ChatDeps(
+        sandbox=runtime.sandbox,
+        workspace="",
+        label=question.label,
+        tool_budget=config.chat_tool_budget,
+        finish="write your answer now",
+        runtime=runtime,
+        scope=question.scope,
+        timezone=question.timezone,
+        activity=activity,
+        detailed=question.detailed,
+    )
+    agent = Agent(
+        model,
+        deps_type=ChatDeps,
+        output_type=str,
+        instructions=SYSTEM_PROMPT,
+        tools=list(TOOLS),
+        model_settings=settings,
+        retries={"tools": 3, "output": 4},
+        capabilities=[
+            ProcessHistory(trim_old_tool_results),
+            ResponseLogger(planning_max_tokens=config.agent_planning_max_tokens),
+        ],
+    )
+
+    @agent.output_validator
+    def acceptable(ctx: RunContext[ChatDeps], text: str) -> str:
+        problems = answer_problems(
+            text,
+            policy=LinkPolicy(ctx.deps.scope.names, ctx.deps.focus),
+            prefix_chars=question.prefix_chars,
+            soft_limit=config.chat_max_answer_chars,
+            lenient=ctx.deps.detailed or ctx.deps.length_retries > 0,
+        )
+        if any("characters" in p for p in problems):
+            ctx.deps.length_retries += 1
+        if problems:
+            log.warning("agent.output_rejected", agent=ctx.deps.label, problems=problems)
+            raise ModelRetry("; ".join(problems))
+        return text.strip()
+
+    loop = asyncio.get_running_loop()
+    last_error: Exception | None = None
+    for attempt in range(1, RUNS + 1):
+        deps.tools_used = 0
+        try:
+            result = await agent.run(
+                question.prompt,
+                message_history=question.history,
+                deps=deps,
+                usage_limits=UsageLimits(
+                    request_limit=40, tool_calls_limit=3 * config.chat_tool_budget
+                ),
+                event_stream_handler=_progress,
+            )
+        except ModelDownError:
+            raise
+        except Exception as exc:
+            last_error = exc
+            error = f"{type(exc).__name__}: {str(exc)[:300]}"
+            log.warning("chat.run_failed", agent=deps.label, attempt=attempt, error=error)
+            remaining = deadline - loop.time()
+            if attempt == RUNS or remaining < MIN_RETRY_SECONDS:
+                break
+            # A dead model is not worth another run; a bad answer is.
+            await probe_model(
+                model,
+                settings,
+                time_limit=min(config.llm_idle_timeout_seconds, remaining / 2),
+                attempts=1,
+            )
+            continue
+        stats = deps.stats.as_dict() | {
+            "attempts": attempt,
+            "tools_used": deps.tools_used,
+            "github_requests": deps.github_used,
+            "model": label,
+        }
+        return Answer(result.output, deps.focus, stats)
+    assert last_error is not None  # noqa: S101
+    raise last_error
+
+
+def answer_problems(
+    text: str, *, policy: LinkPolicy, prefix_chars: int, soft_limit: int, lenient: bool
+) -> list[str]:
+    """What keeps an answer from being sent, phrased as instructions for the model."""
+    body = text.strip()
+    if not body:
+        return ["the answer is empty: write the answer to the question"]
+    problems = []
+    prose = _FENCED.sub("[code]", body)
+    if _HTML.search(prose):
+        problems.append("do not write HTML tags; use the markdown subset (**bold**, `code`, …)")
+    if looks_cut(prose):
+        problems.append(f"the answer looks cut off ({prose[-40:]!r}): finish it")
+    if any(len(line) > 3000 for line in body.splitlines()):
+        problems.append("a line is too long: split it into paragraphs")
+    if len(render_answer(body, prefix="x" * prefix_chars, policy=policy)) > MAX_MESSAGES:
+        problems.append(
+            f"the answer has {len(body)} characters, more than three Telegram messages hold: "
+            "rewrite it shorter, keeping the essentials; never cut it off"
+        )
+    elif len(body) > soft_limit and not lenient:
+        problems.append(
+            f"the answer has {len(body)} characters, more than {soft_limit}: the asker did not "
+            "ask for detail, so rewrite it shorter, keeping the essentials; never cut it off"
+        )
+    return problems
+
+
+async def _progress(ctx: RunContext[ChatDeps], events: AsyncIterable[Any]) -> None:
+    """Streams every request (ADR 0010) and reports when the answer is being written."""
+    async for event in events:
+        if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
+            ctx.deps.activity(messages.ACTIVITY_WRITING)
+
+
+def _with_thinking(settings: ModelSettings, budget: int, api_format: str) -> ModelSettings:
+    """Bounded reasoning per request when ``CHAT_THINKING_BUDGET`` is set (ADR 0013)."""
+    if budget <= 0 or api_format != "anthropic":
+        return settings
+    merged: dict[str, Any] = dict(settings)
+    merged["anthropic_thinking"] = {"type": "enabled", "budget_tokens": budget}
+    merged["max_tokens"] = max(int(merged.get("max_tokens", 0)), budget + 4096)
+    return merged  # type: ignore[return-value]

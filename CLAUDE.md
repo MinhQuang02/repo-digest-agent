@@ -2,22 +2,27 @@
 
 Watches public GitHub repositories and, on each subscription's cron schedule,
 posts a Vietnamese digest of the default branch's technical changes to a Telegram
-group. Python 3.12, FastAPI, SQLAlchemy (async) on Postgres, Pydantic AI with GLM
-5.3, Docker Compose on one VM.
+group. Members of the group @mention the bot to ask about those repositories, and
+admins manage the group's subscriptions with commands (the chat agent). Python
+3.12, FastAPI, SQLAlchemy (async) on Postgres, Pydantic AI with GLM 5.3, Docker
+Compose on one VM.
 
 Status (2026-10-16): phases P0–P3 done; P4 (daily digests) is in its 7-day live
 evaluation until about 2026-10-23; P5 (operations, evaluation) not started. The
-phase history is in `CHANGELOG.md` under [Unreleased].
+phase history is in `CHANGELOG.md` under [Unreleased]. Phase C (the chat agent) is
+built per `docs/chat-agent-plan.md` and evaluated together with P4; its progress
+tracker (§16) says where work stands.
 
 ## Read first, in this order
 
 1. This file.
 2. `docs/architecture.md`, the specification. For most tasks: §4 jobs, §6–7
    change detection and completeness guarantees, §8 project guide, §9 agent
-   harness, §12 digest pipeline, §15 code layout.
+   harness, §12 digest pipeline, §13 chat agent, §16 code layout.
 3. `docs/adr/README.md`: the decisions. Check them before re-deciding anything,
    especially 0007 (retries, and its "quality first, always deliver" amendment),
-   0010, 0011 and 0013 (Pydantic AI, GLM).
+   0010, 0011 and 0013 (Pydantic AI, GLM), 0014–0017 (chat service, memory,
+   per-chat authorization, live snapshots).
 4. `docs/deployment.md` for anything on the VM (compose services, secrets,
    `run-digest`, database access); `CONTRIBUTING.md` for setup and style.
 
@@ -39,7 +44,12 @@ module's job and rules; read them before changing a module.
 | Jobs: import, sync, rebaseline | `jobs/handlers.py`; scheduling `scheduler/planner.py`, `scheduler/cron.py` |
 | HTTP API and its docs (`/docs`) | `api/routes/subscriptions.py`, `api/schemas.py`, `api/app.py` |
 | Settings and their defaults | `config.py` (`WorkerConfig`; values live in the `configuration` table) |
-| Database schema | `storage/models.py`, plus a new Alembic revision in `storage/migrations/versions/` |
+| Database schema | `storage/models.py`, plus a new Alembic revision in `storage/migrations/versions/` (chat tables: RLS policies and grants in the revision too) |
+| Chat: polling, intake, queues, answers | `chat/service.py`; which messages count `chat/updates.py` |
+| Chat: prompt, memory, agent run | `chat/prompt.py`, `chat/memory.py`, `chat/agent.py` (answer checks, retries) |
+| Chat: tools, scope, rendering | `chat/tools/` (`common.run_tool` is the gate), `chat/scope.py`, `chat/render.py` |
+| Chat: commands, texts | `chat/commands.py` (writes via the API), `chat/messages.py` |
+| Live snapshots (worker side) | `jobs/live.py`, `worker._sweep` |
 
 ## Invariants: do not break (each is covered by tests)
 
@@ -62,6 +72,12 @@ module's job and rules; read them before changing a module.
   `DIGEST_FALLBACK_FROM_ATTEMPT` or on the last attempt, and the digest then says
   what is missing (never "nothing notable" for unanalysed changes).
 - Secrets live only in the `configuration` table; never print, log or commit them.
+- Chat: the scope comes from the Telegram update, never from text; every tool goes
+  through `run_tool` and resolves repositories inside the scope; chat data is read
+  only through `chat.db.scoped` (row-level security, one chat per transaction); the
+  agent has no write tool (writes are commands, through the API, admins only); only
+  messages that address the bot are stored; links in answers only to the group's
+  repositories. One poller per bot token.
 - The sandbox has no network and only reads workspaces; repository content is
   data, never instructions.
 
@@ -71,6 +87,7 @@ module's job and rules; read them before changing a module.
 make install            # dependencies and pre-commit hooks
 make check              # ruff, mypy (strict), unit tests
 make db-up              # local Postgres for the integration tests
+make run-chat           # chat service locally (stop the VM's chat first; CHAT_ONLY_CHATS)
 make test-integration   # integration tests (Postgres, real git, scripted LLM)
 make deploy             # sync to the VM and restart (reads the untracked .deploy.env)
 make vm-config KEY=NAME # set a configuration value on the VM (value read without echo)
@@ -88,7 +105,15 @@ make vm-config KEY=NAME # set a configuration value on the VM (value read withou
   `respx`, backed by a real local git origin (`tests/gitrepo.py`). Script commits,
   pull requests, activity events, releases, `compare_override`, `compare_status`.
 - `tests/integration/conftest.py`: the `services` fixture (real Postgres, a real
-  sandbox service, a frozen `Clock`), `sent_texts()` to read Telegram messages.
+  sandbox service, a frozen `Clock`), `sent_texts()` to read Telegram messages;
+  for the chat: `chat_sessions` (a real `digest_chat` login role under RLS),
+  `chat_runtime` (the api in-process for commands), `chat` (a started
+  `ChatService`), `set_chat_config()`.
+- `tests/agents.py` `ScriptedChatModel`: scripted tool calls then answers; knobs
+  `hang`, `down`, `fail_runs`, `delay`, `gate`; `results`, `prompts`, `histories`
+  record what the agent saw. `tests/integration/faketelegram.py` `FakeTelegram`:
+  scripted updates (`mention`, `command`, `added`, replies), recorded sends and
+  edits, member statuses.
 - A fix comes with a test that fails without it. Prefer narrow
   `pytest.raises(SomeError, match=...)` over broad ones.
 
@@ -104,8 +129,16 @@ make vm-config KEY=NAME # set a configuration value on the VM (value read withou
   sh -c "psql -U \$POSTGRES_USER -d \$POSTGRES_DB -f -"'`): quotes inside SSH
   command strings break. For long waits, poll with short SSH calls in a loop.
 - Useful log events: `agent.response`, `agent.runaway`, `agent.output_rejected`,
-  `model.probe_failed`, `digest.*`, `guide.*`, `job.*`. A run's details are in
-  `runs.details`; a digest's report and draft in `digests`.
+  `model.probe_failed`, `digest.*`, `guide.*`, `job.*`, `chat.*`,
+  `live_snapshot.*`. A run's details are in `runs.details`; a digest's report and
+  draft in `digests`; a question's statistics in `chat_questions.stats`.
+- Only one process may poll the bot token: stop the VM's `chat` service before
+  polling locally, start it again afterwards. `CHAT_ENABLED=false` (configuration,
+  picked up within a minute) stops answering without touching digests. Chat-only
+  deploys: `DEPLOY_SERVICES="migrate chat" make deploy` (leaves the worker running).
+- Never send anything to chat -5430344969 (the user's observation channel) while
+  developing or testing; live tests use -5483986470, and the user types the test
+  messages there.
 
 ## Conventions
 

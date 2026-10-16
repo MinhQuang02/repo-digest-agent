@@ -156,6 +156,9 @@ class GitHubClient:
         self._paused_until = 0.0
         self._etags: dict[str, tuple[str, Any]] = {}
         self.requests = 0  # requests sent, for run statistics
+        # Requests left in the current window per resource (core, search, graphql),
+        # from the last response's headers; the chat tools keep a reserve for the sync.
+        self.rate_remaining: dict[str, int] = {}
 
     async def aclose(self) -> None:
         await self._http.aclose()
@@ -318,6 +321,15 @@ class GitHubClient:
             url = response.links.get("next", {}).get("url")
         return releases, changed
 
+    # Generic reads (the chat agent's live tools)
+
+    async def get_json(
+        self, path: str, *, params: dict[str, Any] | None = None, accept: str | None = None
+    ) -> Any:
+        """A GET under ``/repos/…`` or ``/search/…``; the path is built by the caller."""
+        response = await self._get(path, params=params, accept=accept)
+        return response.json()
+
     # GraphQL
 
     async def graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
@@ -409,6 +421,10 @@ class GitHubClient:
                     raise GitHubError(f"GitHub unreachable ({type(exc).__name__})") from None
                 await self._backoff(attempt, name, type(exc).__name__)
                 continue
+            resource = response.headers.get("x-ratelimit-resource")
+            remaining = response.headers.get("x-ratelimit-remaining")
+            if resource and remaining and remaining.isdigit():
+                self.rate_remaining[resource] = int(remaining)
             if response.status_code < 300 or response.status_code == 304:
                 return response
             if response.status_code == 404:

@@ -39,21 +39,35 @@ BUDGET_EXHAUSTED = (
 
 
 async def _call(ctx: RunContext[Any], op: str, **args: Any) -> str:
-    deps: CodeDeps = ctx.deps
+    return await sandbox_call(ctx.deps, ctx.deps.workspace, op, **args)
+
+
+async def sandbox_call(deps: CodeDeps, workspace: str, op: str, **args: Any) -> str:
+    """One sandbox tool on ``workspace``, counted against the run's tool budget."""
+    spend(deps)
+    try:
+        output = await deps.sandbox.call(op, workspace, **args)
+    except ToolError as exc:
+        raise ModelRetry(str(exc)) from None
+    return wrap_data(output) + budget_note(deps)
+
+
+def spend(deps: CodeDeps) -> None:
+    """Count one tool call; past twice the budget, the tools refuse."""
     deps.tools_used += 1
     budget = deps.tool_budget
     if budget and deps.tools_used > 2 * budget:
         raise ModelRetry(BUDGET_EXHAUSTED.format(used=deps.tools_used - 1, finish=deps.finish))
-    try:
-        output = await deps.sandbox.call(op, deps.workspace, **args)
-    except ToolError as exc:
-        raise ModelRetry(str(exc)) from None
-    result = wrap_data(output)
+
+
+def budget_note(deps: CodeDeps) -> str:
+    """The reminder appended to a tool result once the budget is used."""
+    budget = deps.tool_budget
     if budget and deps.tools_used > budget:
-        result += "\n" + BUDGET_REMINDER.format(
+        return "\n" + BUDGET_REMINDER.format(
             used=deps.tools_used, budget=budget, finish=deps.finish
         )
-    return result
+    return ""
 
 
 def wrap_data(text: str) -> str:

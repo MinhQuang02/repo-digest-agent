@@ -6,26 +6,47 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 import respx
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 from testcontainers.community.postgres import PostgresContainer
 
-from repo_digest.config import Settings, WorkerConfig, config_from_rows, get_settings
+from repo_digest.api.app import create_app
+from repo_digest.api.services import ApiServices
+from repo_digest.chat.api import ManagementApi
+from repo_digest.chat.runtime import AdminNotes, ChatRuntime, ConfigHolder
+from repo_digest.chat.service import ChatService
+from repo_digest.config import (
+    ApiConfig,
+    ChatConfig,
+    Settings,
+    WorkerConfig,
+    config_from_rows,
+    get_settings,
+)
 from repo_digest.github.client import API_URL as GITHUB_API
 from repo_digest.github.client import GitHubClient
 from repo_digest.jobs.handlers import Services
+from repo_digest.manage import CHAT_GROUP, ensure_login_role
 from repo_digest.storage.db import create_engine, session_factory
 from repo_digest.storage.models import Checkpoint, Subscription, SubscriptionStatus
 from repo_digest.telegram.admin import AdminNotifier
 from repo_digest.telegram.client import API_URL as TELEGRAM_API
 from repo_digest.telegram.client import TelegramClient
-from tests.agents import ScriptedGuideModel, sandbox_service
+from tests.agents import ScriptedChatModel, ScriptedGuideModel, sandbox_service
 from tests.gitrepo import Origin
 from tests.integration.fakegithub import FakeGitHub
+from tests.integration.faketelegram import FakeTelegram
 
 ROOT = Path(__file__).parents[2]
 BOT_TOKEN = "111:test-bot-token"
@@ -72,7 +93,12 @@ async def engine(database_url: str) -> AsyncIterator[AsyncEngine]:
     engine = create_engine(Settings(database_url=database_url))  # type: ignore[arg-type]
     yield engine
     async with engine.begin() as conn:
-        await conn.execute(text("TRUNCATE subscriptions, configuration RESTART IDENTITY CASCADE"))
+        await conn.execute(
+            text(
+                "TRUNCATE subscriptions, configuration, chats, telegram_state "
+                "RESTART IDENTITY CASCADE"
+            )
+        )
     await engine.dispose()
 
 
@@ -215,8 +241,98 @@ async def add_active(
     return sub
 
 
+# Chat service (phase C): its own database role under row-level security, the api
+# in-process for management commands, Telegram faked with respx.
+CHAT_ROLE = ("test_chat", "chat-pass")
+CHAT_ROWS = {
+    "TELEGRAM_BOT_TOKEN": BOT_TOKEN,
+    "TELEGRAM_ADMIN_CHAT_ID": str(ADMIN_CHAT),
+    "GITHUB_TOKEN": "github_pat_test",
+    "MODEL_PROBE_PAUSE_SECONDS": "0",
+}
+
+
+@pytest.fixture
+async def chat_sessions(
+    engine: AsyncEngine, database_url: str
+) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    await ensure_login_role(engine, *CHAT_ROLE, CHAT_GROUP)
+    url = make_url(database_url).set(username=CHAT_ROLE[0], password=CHAT_ROLE[1])
+    chat_engine = create_async_engine(url, hide_parameters=True)
+    yield session_factory(chat_engine)
+    await chat_engine.dispose()
+
+
+@pytest.fixture
+def telegram(mock_http: respx.MockRouter) -> FakeTelegram:
+    return FakeTelegram(mock_http, BOT_TOKEN)
+
+
+@pytest.fixture
+def chat_model() -> ScriptedChatModel:
+    return ScriptedChatModel()
+
+
+@pytest.fixture
+async def chat_runtime(
+    chat_sessions: async_sessionmaker[AsyncSession],
+    sessions: async_sessionmaker[AsyncSession],
+    services: Services,
+    clock: Clock,
+    mock_http: respx.MockRouter,
+    telegram: FakeTelegram,
+    chat_model: ScriptedChatModel,
+) -> AsyncIterator[ChatRuntime]:
+    api_services = ApiServices(
+        sessions=sessions,
+        github=GitHubClient("github_pat_test", sleep=_no_sleep, max_wait=1),
+        telegram=TelegramClient(BOT_TOKEN, sleep=_no_sleep, max_wait=1),
+        config=ApiConfig(github_token="gh", telegram_bot_token=BOT_TOKEN),  # type: ignore[arg-type]
+        clock=clock,
+    )
+    app = create_app(api_services)
+    app.state.services = api_services
+    mock_http.route(host="api").pass_through()
+    http = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://api")
+    bot = TelegramClient(BOT_TOKEN, sleep=_no_sleep)
+    github = GitHubClient("github_pat_chat", sleep=_no_sleep, max_wait=1)
+    assert services.sandbox is not None
+    yield ChatRuntime(
+        sessions=chat_sessions,
+        telegram=bot,
+        github=github,
+        sandbox=services.sandbox,
+        api=ManagementApi("http://api", http=http),
+        config=ConfigHolder(config_from_rows(ChatConfig, CHAT_ROWS)),
+        notes=AdminNotes(AdminNotifier(bot, ADMIN_CHAT)),
+        data_dir=services.data_dir,
+        workspaces_dir=services.workspaces_dir,
+        clock=clock,
+        models=chat_model.factory(),
+    )
+    await http.aclose()
+    await bot.aclose()
+    await github.aclose()
+    await api_services.aclose()
+
+
+@pytest.fixture
+async def chat(chat_runtime: ChatRuntime) -> AsyncIterator[ChatService]:
+    service = ChatService(chat_runtime)
+    await service.start()
+    yield service
+    for task in list(service.runners.values()):
+        task.cancel()
+
+
+def set_chat_config(runtime: ChatRuntime, **values: object) -> None:
+    """Change chat tunables, as the minute reload does after a database edit."""
+    runtime.config.current = runtime.config.current.model_copy(update=values)
+
+
 __all__ = [
     "ADMIN_CHAT",
+    "CHAT_ROWS",
     "GITHUB_API",
     "HEAD",
     "REPO_JSON",
@@ -227,5 +343,6 @@ __all__ = [
     "add_active",
     "add_subscription",
     "sent_texts",
+    "set_chat_config",
     "telegram_ok",
 ]

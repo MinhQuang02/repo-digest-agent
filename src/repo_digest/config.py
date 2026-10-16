@@ -5,6 +5,8 @@
 Application secrets and tunables are rows of the ``configuration`` table, loaded
 once at startup into ``ApiConfig`` (api) or ``WorkerConfig`` (worker). The api
 reads them through the ``api_configuration`` view, which exposes only its keys.
+The chat service reads ``ChatConfig`` through the ``chat_configuration`` view
+(its ``CHAT_*`` keys and ``CHAT_CONFIG_KEYS``) and re-reads it every minute.
 """
 
 from collections.abc import Mapping
@@ -24,6 +26,14 @@ LogFormat = Literal["json", "console"]
 
 # Keys the api may read: its two tokens and one non-secret default.
 API_CONFIG_KEYS = ("GITHUB_TOKEN", "TELEGRAM_BOT_TOKEN", "IMPORT_MODEL_DEFAULT")
+# Keys the chat service may read besides its own CHAT_* keys (ADR 0016): no
+# Anthropic key, since the chat agent uses GLM only.
+CHAT_CONFIG_KEYS = (
+    "TELEGRAM_BOT_TOKEN", "TELEGRAM_ADMIN_CHAT_ID", "GITHUB_TOKEN", "GLM_BASE_URL",
+    "GLM_API_KEY", "GLM_API_FORMAT", "GLM_MODEL_ID", "GLM_REASONING", "GLM_MAX_TOKENS",
+    "AGENT_PLANNING_MAX_TOKENS", "LLM_IDLE_TIMEOUT_SECONDS", "MODEL_PROBE_ATTEMPTS",
+    "MODEL_PROBE_PAUSE_SECONDS",
+)  # fmt: skip
 
 
 class Settings(BaseSettings):
@@ -44,6 +54,19 @@ class Settings(BaseSettings):
     log_format: LogFormat = "json"
     api_host: str = "127.0.0.1"
     api_port: int = Field(default=8000, ge=1, le=65535)
+    chat_api_url: str = Field(
+        default="http://127.0.0.1:8000",
+        description="The internal HTTP API that the chat service's management commands call",
+    )
+    chat_only_chats: str = Field(
+        default="",
+        description="Comma-separated chat ids; when set, the chat service ignores every other "
+        "chat (local runs against the production bot)",
+    )
+
+    @property
+    def only_chats(self) -> frozenset[int]:
+        return frozenset(int(c) for c in self.chat_only_chats.replace(" ", "").split(",") if c)
 
 
 @lru_cache
@@ -65,10 +88,11 @@ class ApiConfig(BaseModel):
     import_model_default: Literal["glm", "opus"] = "glm"
 
 
-class WorkerConfig(ApiConfig):
-    """Everything the worker needs. LLM keys are needed once a guide is built."""
+class LlmConfig(BaseModel):
+    """Model endpoints and harness limits, shared by the worker and the chat service."""
 
-    telegram_admin_chat_id: int
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
     anthropic_api_key: SecretStr | None = None
     opus_model_id: str = "claude-opus-5-5"
     glm_base_url: str | None = None
@@ -87,6 +111,12 @@ class WorkerConfig(ApiConfig):
     model_probe_attempts: int = Field(default=2, ge=1)
     model_probe_pause_seconds: float = Field(default=15.0, ge=0)
     opus_effort: Literal["low", "medium", "high", "xhigh", "max"] = "xhigh"
+
+
+class WorkerConfig(ApiConfig, LlmConfig):
+    """Everything the worker needs. LLM keys are needed once a guide is built."""
+
+    telegram_admin_chat_id: int
     guide_agent_concurrency: int = Field(default=3, ge=1, le=6)
     guide_agent_attempts: int = Field(default=3, ge=1, le=10)
     guide_tool_budget_per_section: int = Field(default=60, ge=5)
@@ -121,7 +151,44 @@ class WorkerConfig(ApiConfig):
     test_globs: str = ",".join(DEFAULT_TEST_GLOBS)
 
 
-def config_from_rows[T: ApiConfig](model: type[T], rows: Mapping[str, str]) -> T:
+class ChatConfig(LlmConfig):
+    """The chat service (phase C): Telegram questions and commands, GLM only (ADR 0014)."""
+
+    telegram_bot_token: SecretStr
+    telegram_admin_chat_id: int
+    github_token: SecretStr | None = None
+    # A token of its own for questions; GITHUB_TOKEN when unset (plan D13).
+    chat_github_token: SecretStr | None = None
+    # Master switch: off, addressed messages are dropped unanswered.
+    chat_enabled: bool = True
+    # From the question's arrival to its answer (R14).
+    chat_answer_timeout_seconds: float = Field(default=600.0, gt=0)
+    chat_concurrency: int = Field(default=3, ge=1, le=16)
+    # Waiting questions per group before "busy" replies; 0 means no cap (D11).
+    chat_max_queued_per_chat: int = Field(default=20, ge=0)
+    # Older questions (after an outage) get an apology instead of an answer (D12).
+    chat_stale_question_minutes: float = Field(default=30.0, gt=0)
+    chat_tool_budget: int = Field(default=25, ge=1)
+    chat_github_requests_per_question: int = Field(default=30, ge=0)
+    # Below this many core requests left this hour, live GitHub tools refuse.
+    chat_github_quota_reserve: int = Field(default=1000, ge=0)
+    chat_history_max_tokens: int = Field(default=16_000, ge=1000)
+    chat_history_keep_tokens: int = Field(default=6000, ge=0)
+    chat_summary_max_tokens: int = Field(default=2000, ge=200)
+    chat_profile_max_tokens: int = Field(default=300, ge=50)
+    chat_max_answer_chars: int = Field(default=3500, ge=500)
+    # Bounded GLM reasoning per request (Anthropic format); 0 leaves it off (ADR 0013).
+    chat_thinking_budget: int = Field(default=0, ge=0)
+    chat_default_cron: str = "0 8 * * *"
+    chat_default_timezone: str = "Asia/Ho_Chi_Minh"
+    chat_retention_days: int = Field(default=90, ge=1)
+
+    @property
+    def question_github_token(self) -> SecretStr | None:
+        return self.chat_github_token or self.github_token
+
+
+def config_from_rows[T: BaseModel](model: type[T], rows: Mapping[str, str]) -> T:
     """Build a config model from ``configuration`` rows; keys are case-insensitive."""
     data = {key.lower(): value for key, value in rows.items() if key.lower() in model.model_fields}
     try:
@@ -142,3 +209,13 @@ async def load_api_config(session: AsyncSession) -> ApiConfig:
 async def load_worker_config(session: AsyncSession) -> WorkerConfig:
     rows = await session.execute(text("SELECT key, value FROM configuration"))
     return config_from_rows(WorkerConfig, {str(key): str(value) for key, value in rows})
+
+
+async def load_chat_config(
+    session: AsyncSession, *, view: str = "chat_configuration"
+) -> ChatConfig:
+    """``view`` is ``configuration`` for operators checking the whole table."""
+    if view not in ("chat_configuration", "configuration"):
+        raise ValueError(f"unknown configuration source {view!r}")
+    rows = await session.execute(text(f"SELECT key, value FROM {view}"))  # noqa: S608
+    return config_from_rows(ChatConfig, {str(key): str(value) for key, value in rows})

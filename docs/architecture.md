@@ -8,50 +8,54 @@ or tuned by the measurements of phase P0.
 
 Repo Digest Agent watches public GitHub repositories. On each subscription's
 cron schedule it analyses the technical changes on the default branch and posts
-a Vietnamese digest to a Telegram chat.
+a Vietnamese digest to a Telegram chat. Between digests, members of the group
+@mention the bot to ask about the repositories the group follows, and the group's
+admins manage its subscriptions with commands (§13).
 
 | Topic | Decision |
 |---|---|
-| Users | 10–15 internal users, about 4–5 repositories each, calling the API with `curl` |
+| Users | 10–15 internal users, about 4–5 repositories each, calling the API with `curl`; members of the subscribed Telegram groups, who ask the bot and (admins) manage the group's subscriptions from Telegram (§13) |
 | Repositories | Public GitHub repositories only; only the default branch is tracked. The largest expected repository has about 50k commits; no size limit is enforced |
 | Isolation | Each (repository, Telegram chat) pair is an independent subscription with its own git mirror, guide, checkpoints, caches and workspaces. Nothing is shared between subscriptions, even for the same repository |
 | Schedule | Cron expression plus IANA time zone, at most once per local day ([ADR 0006](adr/0006-cron-at-most-once-per-local-day.md)). A cron tick that arrives while the subscription is still importing is skipped. The digest is posted when analysis finishes and may be later than the cron time |
 | Background sync | Hourly and LLM-free: fetch the mirror, record activity, tags and releases, compute diffs of new commits and of commits removed by force-pushes ([ADR 0008](adr/0008-precompute-diffs-and-prefilter-in-hourly-sync.md)) |
-| Analysis | LLMs run only at cron time |
+| Analysis | LLMs run at cron time for digests, and for questions asked in groups (§13) |
 | Reported | Technical changes, releases and tags, force-pushes (including temporary commits that were later overwritten). CI/build-only changes are not reported |
-| Models | GLM 5.3 (GreenNode endpoint, Anthropic format, [ADR 0013](adr/0013-glm-through-the-anthropic-format.md)) for everything by default: import and rebaseline ([ADR 0011](adr/0011-glm-imports-with-narrow-section-agents.md)), group analysis, digest composition, guide updates. Claude Opus 5.5 (Anthropic API, model id configurable, default `claude-opus-5-5`) is selectable for import and rebaseline |
+| Models | GLM 5.3 (GreenNode endpoint, Anthropic format, [ADR 0013](adr/0013-glm-through-the-anthropic-format.md)) for everything by default: import and rebaseline ([ADR 0011](adr/0011-glm-imports-with-narrow-section-agents.md)), group analysis, digest composition, guide updates, the chat agent (GLM only). Claude Opus 5.5 (Anthropic API, model id configurable, default `claude-opus-5-5`) is selectable for import and rebaseline |
 | Guide rebuild | Only on demand (`POST /subscriptions/{id}/rebaseline`) |
 | Cost | Guide quality takes priority over cost: no cost ceiling; limits exist only to stop runaway agent loops |
 | GitHub access | git over HTTPS for history, trees and file contents ([ADR 0002](adr/0002-git-mirrors-for-history-and-diffs.md)); REST/GraphQL for repository metadata, activity, pull requests, releases and cross-checks |
-| Security | Internal API without authentication; network exposure of the VM is handled by the operator. Read-only code tools run in a network-less sandbox ([ADR 0004](adr/0004-persistent-network-less-sandbox-service.md)). Prompt injection is a low priority |
+| Security | Internal API without authentication; network exposure of the VM is handled by the operator. Everything reached from Telegram is authorized per group, below the model ([ADR 0016](adr/0016-per-chat-authorization.md)). Read-only code tools run in a network-less sandbox ([ADR 0004](adr/0004-persistent-network-less-sandbox-service.md)) |
 | Deployment | One VM, Docker Compose ([deployment.md](deployment.md)) |
 
 ## 2. Components
 
 ```text
-            curl (internal users)
-                     │
-                     ▼
-            ┌─────────────────┐  repository and chat checks
-            │  api (FastAPI)  │─────────────▶ GitHub, Telegram (create / patch only)
-            └────────┬────────┘
-                     │ subscriptions, jobs
-                     ▼
-            ┌─────────────────┐
-            │    Postgres     │  state · job queue · configuration
-            └────────┬────────┘
-                     │ claim jobs (FOR UPDATE SKIP LOCKED)
-                     ▼
-            ┌─────────────────┐  git + REST/GraphQL ──▶ GitHub
-            │ worker (asyncio)│  Anthropic / GLM    ──▶ LLMs
-            │ scheduler, jobs │  Bot API            ──▶ Telegram
-            └───┬─────────┬───┘
-     Unix socket│         │files
-                ▼         ▼
-     ┌─────────────┐   $DATA_DIR/subscriptions/<id>/
-     │  sandbox    │   mirror.git · guide/ · staging/
-     │ no network  │◀─ workspaces/ (mounted read-only)
-     └─────────────┘
+     curl (internal users)        Telegram groups ◀── long polling, replies
+              │                                  │
+              ▼          management commands     ▼
+     ┌─────────────────┐◀────────────────┌─────────────────┐  GLM, GitHub (read)
+     │  api (FastAPI)  │                 │ chat (asyncio)  │──────────────▶
+     └────────┬────────┘                 │ questions,      │
+              │ subscriptions, jobs      │ commands, agent │
+              ▼                          └──┬───────┬──────┘
+     ┌─────────────────┐  RLS: one chat     │       │ data/ read-only,
+     │    Postgres     │◀───────────────────┘       │ sandbox socket
+     │ state · queue · │                            │
+     │ configuration   │                            │
+     └────────┬────────┘                            │
+              │ claim jobs (FOR UPDATE SKIP LOCKED) │
+              ▼                                     │
+     ┌─────────────────┐  git + REST/GraphQL ──▶ GitHub
+     │ worker (asyncio)│  Anthropic / GLM    ──▶ LLMs
+     │ scheduler, jobs │  Bot API            ──▶ Telegram
+     └───┬─────────┬───┘                            │
+Unix socket│       │files                           │
+           ▼       ▼                                ▼
+┌─────────────┐   $DATA_DIR/subscriptions/<id>/   mirror.git · guide/ · staging/
+│  sandbox    │   $DATA_DIR/workspaces/  (digest runs, live snapshots)
+│ no network  │◀─ (mounted read-only)
+└─────────────┘
 ```
 
 - **api** writes subscriptions and jobs. The only outbound calls it makes are the
@@ -59,9 +63,14 @@ a Vietnamese digest to a Telegram chat.
   holds `GITHUB_TOKEN` and `TELEGRAM_BOT_TOKEN` and no LLM credentials
   ([ADR 0005](adr/0005-secrets-in-configuration-table.md)).
 - **worker** runs the scheduler and every job (import, sync, digest,
-  rebaseline). It is the only component that runs git, calls LLMs, talks to the
-  sandbox and posts digests. All GitHub API calls go through one process-wide
-  queue because every subscription shares one token.
+  rebaseline). It is the only component that writes git mirrors and workspaces,
+  runs jobs and posts digests. All its GitHub API calls go through one
+  process-wide queue because every subscription shares one token.
+- **chat** ([ADR 0014](adr/0014-chat-service-with-telegram-long-polling.md))
+  long-polls Telegram, answers @mentions with a GLM agent whose tools read the
+  group's digests, the live snapshot (through the sandbox), the mirrors (read-only)
+  and GitHub, and runs management commands by calling the api. Its database role
+  sees one chat's rows at a time (§13).
 - **Postgres** holds all structured state, the job queue and the `configuration`
   table ([ADR 0003](adr/0003-postgres-as-single-state-store.md)).
 - **sandbox** is a long-running container without network, credentials or write
@@ -86,7 +95,11 @@ a Vietnamese digest to a Telegram chat.
 - A subscription paused only because of Telegram keeps its hourly sync, so no
   activity is lost; only digests stop.
 - A group upgraded to a supergroup (`migrate_to_chat_id`) has its `chat_id`
-  updated automatically.
+  updated automatically (by the chat service through the api when it sees the
+  upgrade, otherwise by the worker's next probe), and the group's chat memory
+  moves with it.
+- When the bot is added to a group, the chat service records the group and posts a
+  welcome with the group's chat id and how to subscribe (§13).
 
 ## 4. Jobs and scheduling
 
@@ -99,7 +112,7 @@ time (per-subscription lock). Jobs run only for `ACTIVE` subscriptions, except
 | Job | Trigger | LLM | Steps |
 |---|---|---|---|
 | `import` | Create, retry | Opus (or GLM) | Read `base_sha` → clone mirror → preprocess → guide agent → validate → activate |
-| `sync` | Hourly | None | Skip when HEAD is unchanged; fetch; store activity; fetch and pin commits removed by force-pushes; diffs and PR association of new commits; tag and release snapshots; ref-chain check |
+| `sync` | Hourly | None | Skip when HEAD is unchanged; fetch; store activity; fetch and pin commits removed by force-pushes; diffs and PR association of new commits; tag and release snapshots; ref-chain check; refresh the chat agent's live snapshot of HEAD (ADR 0017) |
 | `digest` | Cron | GLM | Catch-up sync to HEAD → write `pending` → prefilter → group analysis (map) → digest composition (reduce) → coverage check → render → send → ack → guide update → clean workspace |
 | `rebaseline` | Manual | Opus or GLM | Build a new guide at the **checkpoint SHA** in staging; swap it in with one transaction |
 
@@ -139,6 +152,9 @@ Checks on create:
    from their own group after adding the bot. The message is sent inside the
    database transaction that creates the subscription: if it fails, nothing is
    stored.
+
+The same endpoints serve the management commands of Telegram groups: the chat
+service authorizes the group and its admin, then calls them (§13.6).
 
 Errors are `422` for invalid input or failed checks (the message says which),
 `404` for unknown subscriptions, `409` when the action does not fit the
@@ -440,7 +456,11 @@ through the validating `write_section` tool
 - Models have no tool that sends messages, writes files or reaches the network.
   The digest is schema output that code validates, renders as HTML and sends.
 - Repository content is always wrapped in markers that label it as data.
-- Links in a digest may only point to `https://github.com/{owner}/{repo}/...`.
+- Links in a digest may only point to `https://github.com/{owner}/{repo}/...`;
+  links in a chat answer only to the group's repositories.
+- The chat service holds the bot token, a GitHub token and the GLM key, reads the
+  data directory read-only and sees one chat's rows at a time (§13.4); its agent has
+  no write tool.
 - Guide section replacements are validated before they are written.
 - Diffs are stored per commit in `commit_diffs`; mirrors and workspaces live
   outside the sandbox, which only reads workspaces.
@@ -518,20 +538,156 @@ message type.
 - Import finished: the chat is told "đã sẵn sàng, bản tin đầu tiên lúc X". Import
   failed: the chat and the admin channel are told.
 
-## 13. Storage
+## 13. Chat agent
+
+Phase C, [`chat-agent-plan.md`](chat-agent-plan.md). Members of a subscribed group
+@mention the bot (or reply to one of its messages, digests included) to ask about the
+group's repositories; admins manage the group's subscriptions with commands. GLM only.
+
+### 13.1 Flow
+
+1. `getUpdates` long polling; the next offset is stored after each batch
+   ([ADR 0014](adr/0014-chat-service-with-telegram-long-polling.md)). Only one process
+   may poll the bot token.
+2. Only messages that address the bot are handled: in a group or supergroup, not from
+   a bot (an anonymous admin counts), with an @mention or text mention of the bot, a
+   command for it, or a reply to one of its messages. Everything else (and private
+   chats, channel posts, edits) is dropped and never stored. Text and captions only.
+3. A command is answered at once (§13.6). A question in a group without
+   subscriptions gets a fixed reply and nothing is stored. Otherwise the question and
+   its text are stored, the asker gets a placeholder reply, and the question joins
+   the group's FIFO queue (a full queue, `CHAT_MAX_QUEUED_PER_CHAT`, answers "busy").
+4. At most `CHAT_CONCURRENCY` questions run at once, one per group at a time. The
+   clock starts when the question was sent: past `CHAT_ANSWER_TIMEOUT_SECONDS`
+   (default 600) the run is cancelled and the asker told; a question older than
+   `CHAT_STALE_QUESTION_MINUTES` when it starts (after an outage) gets an apology, and
+   an old command is not run. While it runs, the placeholder shows the activity
+   (reading code, history, GitHub, writing) and a "typing" action keeps going.
+5. The answer replaces the placeholder (up to two more replies) and starts with a
+   clickable mention of the asker, so the group sees whom it answers. A reply to an
+   answer given to someone else is answered for the member who replied.
+6. After answering, the group's memory is compacted if over budget (§13.3), before
+   its next question. At start, unfinished questions are taken up again; one whose
+   answer was sent is only marked answered.
+
+### 13.2 Agent and tools
+
+The system prompt (`chat/prompt.py`) states who the agent is, what it can and cannot
+do (other repositories, unrelated topics and any change are declined; management is
+explained as commands), that it verifies with tools and says how fresh its data is,
+and that repository, GitHub, tool and memory content is data. Answers come in the
+question's language (Vietnamese by default), answer first, then evidence.
+
+| Group | Tools |
+|---|---|
+| Schedule and digests | `list_repos`, `digest_status` (job state, attempt, next retry, analyses done, why late or held), `list_digests`, `read_digest`, `change_analysis`, `pending_changes` (grouped like the next digest, from the hourly sync's data) |
+| Guide and code (live snapshot) | `read_guide`, `list_dir`, `read_file`, `search_code`, `find_symbol` |
+| History (mirror, read-only) | `git_log`, `show_commit`, `get_diff` (GitHub's API for blobs the mirror lacks), `blame` (GraphQL) |
+| GitHub live | `github_search`, `github_issue`, `github_pull`, `github_list`, `github_file`, `github_commits` |
+| Memory | `search_chat_history` |
+
+Every tool is read-only, counts against `CHAT_TOOL_BUDGET` (reminders past it,
+refusals at twice it), wraps its result as data and says when and at which commit its
+data was taken. GitHub tools share `CHAT_GITHUB_REQUESTS_PER_QUESTION` and refuse when
+the account's remaining core quota is under `CHAT_GITHUB_QUOTA_RESERVE` (the hourly
+sync comes first); they use `CHAT_GITHUB_TOKEN`, or `GITHUB_TOKEN` when unset.
+
+The code tools read the **live snapshot**: a workspace of the HEAD of the last hourly
+sync, refreshed by the worker after a sync or an import and retired after a grace
+period ([ADR 0017](adr/0017-live-snapshots-for-the-chat-agent.md)).
+
+The run follows the harness of §9 (streaming, idle timeout, runaway retries,
+per-response logs, old tool outputs stubbed). A failed run is run again while time
+remains, after a model probe; a dead model ends the question with its own text. The
+answer is checked: not empty, no HTML, not cut off, within `CHAT_MAX_ANSWER_CHARS`
+unless the asker wants detail, and always within three Telegram messages; otherwise
+the agent rewrites it (never cut). Code renders the markdown subset to Telegram HTML,
+links `#123` and SHAs, and allows links only to the group's repositories. If Telegram
+refuses the HTML, the text is sent once more as plain text. `CHAT_THINKING_BUDGET`
+(off by default) enables bounded GLM reasoning.
+
+### 13.3 Prompt and memory
+
+[ADR 0015](adr/0015-chat-memory-and-prompt-caching.md). The prompt goes from the most
+to the least stable, so consecutive questions extend the cached prefix: system prompt
+and tools; the group context (a card per repository built by code: schedule, last
+digest, guide SHA, the guide overview's first paragraph); the rolling summary and the
+verbatim recent turns (questions and final answers as user and assistant messages,
+each question stamped with an absolute time); then the new turn (current time and
+weekday in the group's time zone, the asker and their profile, the digest or answer it
+replies to, the question).
+
+Memory is per group. Past `CHAT_HISTORY_MAX_TOKENS` of verbatim turns, one GLM run
+folds the oldest into the summary (keeping `CHAT_HISTORY_KEEP_TOKENS`) and updates the
+profiles of the members who asked in them, from their own messages only; validators
+keep both within their caps by rewriting. Raw messages are kept
+`CHAT_RETENTION_DAYS` (90); `/memory`, `/forget` and `/forget_me` show and clear it.
+
+### 13.4 Authorization
+
+[ADR 0016](adr/0016-per-chat-authorization.md). Layer 1, below the model: the scope
+(the group's subscriptions) is built by code from the update, and every tool resolves
+repositories only inside it; Postgres row-level security limits the chat role to the
+current chat's rows (`SET LOCAL repo_digest.chat_id`), with read-only grants on core
+tables; GitHub requests are built from the scope and search queries cannot name other
+repositories; links are locked to the scope; write commands need a Telegram admin of
+the group; the agent has no write tool. Layer 2: the system prompt and the data
+markers.
+
+### 13.5 Bot membership
+
+Added to a group: the group is recorded (`chats`) and a welcome is posted (never for a
+stale event). Removed: recorded; the worker's hourly probe pauses the group's
+subscriptions as before. Privacy mode decides which messages Telegram delivers: in
+privacy mode, commands and replies to the bot always arrive; whether plain @mentions
+do is checked live, and the fix is the operator's (BotFather `/setprivacy` off and
+re-adding the bot, or making the bot an admin).
+
+### 13.6 Commands
+
+| Command | Who | Effect |
+|---|---|---|
+| `/help` | member | Usage and commands |
+| `/repos` | member | The group's subscriptions: status, schedule, next and last digest |
+| `/status <repo>` | member | Today's digest progress, last sync |
+| `/memory`, `/forget_me` | member | What the bot remembers about the group and the asker; clear the asker's profile |
+| `/subscribe <repo_url> [cron] [timezone]` | admin | `POST /subscriptions` for this chat and topic (`CHAT_DEFAULT_CRON`, `CHAT_DEFAULT_TIMEZONE`) |
+| `/unsubscribe <repo>` | admin | `DELETE`, after repeating the command with `confirm` |
+| `/schedule <repo> <cron> [timezone]` | admin | `PATCH` the schedule |
+| `/run`, `/rebaseline`, `/retry <repo>` | admin | `POST …/run`, `…/rebaseline`, `…/retry` |
+| `/forget` | admin | Clear the group's memory |
+
+`<repo>` is `owner/name`, `name` or the subscription id, resolved only among the
+group's subscriptions; the chat and topic come from the update. Admins are the
+group's creator, administrators and anonymous admins (`getChatMember`, cached).
+Commands are registered with `setMyCommands` for group chats.
+
+### 13.7 Configuration
+
+The chat service reads the `chat_configuration` view (its `CHAT_*` keys and the
+Telegram, GitHub and GLM keys) and re-reads it every minute; `CHAT_ENABLED=false`
+stops answering within a minute. Keys and defaults: `ChatConfig` in `config.py`.
+
+## 14. Storage
 
 **Postgres** (all tables below are implemented; `storage/models.py` is the reference).
 Every subscription-scoped table references `subscriptions(id)` with
-`ON DELETE CASCADE`.
+`ON DELETE CASCADE`; every chat table references `chats(chat_id)` the same way.
+Row-level security limits the chat service's role to one chat (§13.4).
 
 | Table | Main columns |
 |---|---|
 | `configuration` | `key`, `value`, `updated_at` |
-| `subscriptions` | `id`, `repo_owner`, `repo_name`, `repo_id`, `repo_node_id`, `default_branch`, `chat_id`, `thread_id`, `cron`, `timezone`, `import_model`, `status`, `base_sha`, `guide_sha`, `next_run_at`, `head_sha` and `head_observed_at` (last HEAD synced), `created_at` |
+| `subscriptions` | `id`, `repo_owner`, `repo_name`, `repo_id`, `repo_node_id`, `default_branch`, `chat_id`, `thread_id`, `cron`, `timezone`, `import_model`, `status`, `base_sha`, `guide_sha`, `next_run_at`, `head_sha` and `head_observed_at` (last HEAD synced), `live_snapshot` (the chat agent's snapshot of that HEAD), `created_at` |
 | `jobs` | `id`, `subscription_id`, `kind` (`import` / `sync` / `digest` / `rebaseline`), `scheduled_at`, `state`, `attempt`, `locked_by`, `locked_at` |
 | `runs` | Timing, result, error, GitHub request count, LLM tokens, warnings, `pending` (`sha`, `tree`, `observed_at`) |
 | `digests` | One per digest: `status` (collecting, rendered, acked, abandoned), range start, `pending` (`sha`, `tree`, `observed_at`), `kind` (notable, quiet, empty), collection `report`, composition `draft` |
 | `deliveries` | `digest_id`, sequence, rendered text, `message_id`, `sent_at` |
+| `chats` | Telegram groups the bot was added to: `chat_id`, type, title, forum, bot status, added and removed times |
+| `chat_messages` | The group's memory: messages that addressed the bot and its answers (sender, text, time, the member an answer is for, question) |
+| `chat_questions` | One per question: state (`queued`, `running`, `answered`, `timed_out`, `failed`, `refused`, `stale`), times, placeholder and answer message ids, statistics (tokens, cached tokens, requests, tools, seconds, GitHub requests) |
+| `chat_memory`, `chat_members` | The group's rolling summary (and the message it covers up to); each member's profile |
+| `telegram_state` | The long-polling offset |
 | `checkpoints` | `subscription_id`, sequence, `sha`, `tree`, `observed_at`, `run_id`, `acked_at` |
 | `activity_events` | GitHub `event_id`, type, `before`, `after`, time, `duplicate`, `removed_commits` (force-pushes) |
 | `tag_snapshots` | `tags` (name → object SHA, commit), `changes` (new, deleted, moved), `baseline`; written only when tags change |
@@ -550,28 +706,32 @@ $DATA_DIR/subscriptions/<id>/
   staging/                 # import / rebaseline work in progress
 $DATA_DIR/workspaces/<id>-<kind>-<sha12>/
                            # snapshot for the sandbox's tools (mounted read-only
-                           # there), deleted after the run
+                           # there), deleted after the run; <id>-live-<sha12> is
+                           # the chat agent's snapshot of the synced HEAD
 ```
 
 Workspaces are `git archive` extractions in which every symbolic link has been
 replaced by a small text file naming its target, so no tool, check or
 preprocessing step can be led outside the snapshot.
 
-## 14. Observability
+## 15. Observability
 
 Structured JSON logs with credential redaction (one `agent.response` line per
 LLM response, `agent.output_rejected` with the reasons, `model.probe_failed`,
-`digest.*` and `job.*` events), every run's details in `runs.details`, and the
-Telegram admin channel for errors, pause/resume notices and a daily heartbeat.
+`digest.*`, `job.*`, `chat.*` and `live_snapshot.*` events), every run's details in
+`runs.details`, every question's statistics in `chat_questions.stats`, and the
+Telegram admin channel for errors, pause/resume notices, a daily heartbeat and chat
+failures (one note per kind and hour).
 Metrics and dashboards are phase P5.
 
-## 15. Code layout
+## 16. Code layout
 
 ```text
 src/repo_digest/
   api/         FastAPI app (Swagger UI at /docs), routes, schemas
   scheduler/   cron schedules, planner (digests on cron, hourly syncs), job queue
-  jobs/        job handlers: import, sync, digest (delegates), rebaseline
+  jobs/        job handlers: import, sync, digest (delegates), rebaseline; live
+               snapshots for the chat agent (live.py)
   github/      REST/GraphQL client: one queue, rate limits, ETag, retries
   gitmirror/   per-subscription git mirrors: clone, fetch, history, diffs, snapshots
   tracking/    LLM-free collection: activity, force-pushes, diffs, noise, PR
@@ -581,18 +741,21 @@ src/repo_digest/
   digest/      digest pipeline: groups, analysis (map), composition (reduce), texts
   sandbox/     sandbox service (server) and its client
   telegram/    Bot API client, message texts, HTML rendering and splitting
+  chat/        chat service: polling, intake, queues, scope, agent, prompt, tools,
+               memory, commands, answer rendering (§13)
   storage/     Postgres models, migrations, database setup
   config.py    bootstrap settings and the configuration-table schema
   logs.py      structured logging with redaction
   manage.py    operator CLI (configuration, roles, run-digest)
   worker.py    worker entry point: scheduler loop, job execution, sweeps
-tests/         unit/, integration/ (Postgres), agents.py (scripted LLM), gitrepo.py
-docker/        app image (api, worker, sandbox)
+tests/         unit/, integration/ (Postgres, fake GitHub and Telegram), agents.py
+               (scripted LLMs), gitrepo.py
+docker/        app image (api, worker, chat, sandbox)
 docs/          architecture.md, deployment.md, adr/
 scripts/       deploy.sh, vm-set-config.sh
 ```
 
-## 16. Roadmap
+## 17. Roadmap
 
 Each phase ends with a review before the next one starts.
 
@@ -604,9 +767,10 @@ Each phase ends with a review before the next one starts.
 | P2 – Collection | GitHub client, git mirror, Activity API, diffs, noise filter, PR grouping, tags and releases, snapshots | On sglang: diffs match GitHub statistics; the cross-checks run |
 | P3 – Import and guide | Preprocessing, sandbox image and tools, guide agent, staging + single-transaction activation, `/rebaseline` | sglang guide has all 11 sections within size caps and every path exists; cron ticks during import are skipped |
 | P4 – Sync and digest | Hourly LLM-free sync; at cron time group analysis and digest composition; coverage checks; rendering and splitting; pending → send → ack; guide update; workspace cleanup | 7 days live on 2–3 repositories: cross-checks report no gaps, every digest ≤ 3 messages, the guide does not grow |
+| C – Chat agent (during P4) | Telegram intake, per-group scope and RLS, chat agent with tools, memory, live GitHub tools, management commands, live snapshots ([plan](chat-agent-plan.md)) | Evaluated with P4: every addressed message answered or told why, no leak across groups, latency and caching targets, answer quality judged by the user |
 | P5 – Operations and evaluation | Metrics, alerts, retention; nightly `git maintenance` and the monthly mirror re-clone (ADR 0002, moved from P2); evaluation set from 1–2 weeks of hand-labelled sglang pull requests | Dashboard works; "technical" classification accuracy reaches the agreed threshold |
 
-## 17. Risks and open questions
+## 18. Risks and open questions
 
 **Known risks**
 
@@ -617,6 +781,9 @@ Each phase ends with a review before the next one starts.
 - Guide quality may drift after many GLM edits.
 - One GitHub token is shared by every subscription.
 - Many crons at the same time delay digests.
+- Questions and digests share the GLM endpoint (`CHAT_CONCURRENCY` against
+  `ANALYSIS_CONCURRENCY`), the GitHub account's quota (per-question budget, reserve)
+  and the VM's memory.
 - GitHub may refuse to serve some force-pushed-away commits by SHA (Compare API
   fallback).
 
@@ -625,4 +792,5 @@ Each phase ends with a review before the next one starts.
 - Acceptable classification accuracy (P5).
 - Token caps per guide section (P3).
 - Raw report retention (default 30 days).
-- Where metrics are scraped and visualised (P5).
+- Where metrics are scraped and visualised (P5; the original brief suggested
+  Prometheus metrics).

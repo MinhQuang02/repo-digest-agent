@@ -31,7 +31,7 @@ from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.settings import ModelSettings
 
-from repo_digest.config import WorkerConfig
+from repo_digest.config import LlmConfig
 
 log = structlog.get_logger(__name__)
 
@@ -84,7 +84,7 @@ async def probe_model(
     raise ModelDownError(error)
 
 
-async def check_model(model: Model, settings: ModelSettings, config: WorkerConfig) -> None:
+async def check_model(model: Model, settings: ModelSettings, config: LlmConfig) -> None:
     """``probe_model`` with the configured timeout, attempts and pause."""
     await probe_model(
         model,
@@ -95,7 +95,7 @@ async def check_model(model: Model, settings: ModelSettings, config: WorkerConfi
     )
 
 
-def build_model(kind: str, config: WorkerConfig) -> tuple[Model, ModelSettings, str]:
+def build_model(kind: str, config: LlmConfig) -> tuple[Model, ModelSettings, str]:
     """Model, settings and a label (``glm z-ai/glm-5.3``) for one kind of run."""
     idle = config.llm_idle_timeout_seconds
     if kind == "opus":

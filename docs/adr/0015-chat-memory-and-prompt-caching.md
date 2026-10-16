@@ -1,0 +1,74 @@
+# ADR 0015: Chat memory and prompt caching
+
+- Status: Accepted
+- Date: 2026-10-16
+
+## Context
+
+The chat agent needs per-group conversation memory that grows over time without
+overflowing the context (R2, R3), learns about each asker (R5), is time-aware (R6),
+gives GLM just enough context and fetches the rest with tools (R7), and keeps
+consecutive questions on the provider's prompt cache (R4). The GreenNode gateway
+caches prompt prefixes automatically (about 95 % hits measured in P0 and P3), so
+what matters is a byte-stable prefix.
+
+## Decision
+
+**Prompt layout, from the most to the least stable** (`chat/prompt.py`):
+
+1. The system prompt and the tool definitions: the same for every group and
+   question.
+2. The group context, built by code: one card per repository (name, default
+   branch, schedule, last digest, guide SHA, the first paragraph of the guide's
+   overview). It changes only when a subscription or a digest changes. Guides
+   (10–12k tokens each) are fetched with `read_guide`.
+3. The memory: the rolling summary, then the verbatim recent turns (each question
+   and its final answer; tool calls of earlier turns are not kept), as real
+   user/assistant messages, each question stamped with an absolute time
+   (`[2026-10-16 14:03 +07] Minh (@minh): …`). Relative times would break the cache.
+4. The new turn: the current time and weekday in the group's time zone, the asker
+   and their profile, what the question replies to (a digest is described in full),
+   then the question.
+
+A test proves the history of consecutive questions only grows (the prefix stays
+identical); messages carry their own timestamps so the same turns always build the
+same messages.
+
+**Memory** (`chat/memory.py`, tables `chat_messages`, `chat_memory`, `chat_members`):
+
+- One memory per group (chat id). Only addressed messages and the bot's answers are
+  stored; commands are not part of it.
+- When the verbatim turns exceed `CHAT_HISTORY_MAX_TOKENS` (16k), one GLM run folds
+  the oldest turns into the summary, keeping `CHAT_HISTORY_KEEP_TOKENS` (6k) of
+  recent turns, and updates the profile of each member who asked in the folded turns
+  from their own messages only. It runs after an answer, before the group's next
+  question. Large steps keep the prefix stable for many questions in between.
+- Validators keep the summary (`CHAT_SUMMARY_MAX_TOKENS`) and profiles
+  (`CHAT_PROFILE_MAX_TOKENS`) within their caps by asking for a rewrite, never by
+  cutting (the GLM quirk of `CLAUDE.md`). Tokens are estimated as characters / 3,
+  which is conservative for Vietnamese.
+- If compaction keeps failing, the prompt leaves out the oldest verbatim turns past
+  1.5 times the budget; they stay searchable with `search_chat_history`.
+- `/memory` shows the summary and the asker's profile; `/forget` (admins) clears the
+  group's messages, summary and profiles; `/forget_me` clears the asker's profile.
+  Raw messages are deleted after `CHAT_RETENTION_DAYS` (90).
+- Every tool result says when and at which commit its data was taken, and schedule
+  tools give absolute and relative times.
+
+## Consequences
+
+- At start of a question the prompt stays around 10–30k tokens after months of use
+  (16k of turns at most, plus the cards and the summary).
+- The cache is broken once a day by the group context (last digest) and at each
+  compaction; between them every question extends the cached prefix.
+- The agent cannot see what members said without addressing it; askers restate it.
+
+## Alternatives considered
+
+- **The transcript as one user message:** simpler, but the model treats earlier
+  answers as text rather than its own turns, and alternation is easier to keep
+  correct with real messages.
+- **Memory per forum topic:** finer, but the requirement says per group; the topic
+  of each message is recorded and answers go to the same topic.
+- **Embeddings for retrieval:** not needed at this volume; a text search over the
+  group's own messages covers lookups.

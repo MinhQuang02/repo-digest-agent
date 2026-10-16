@@ -9,7 +9,7 @@ over SSH: there is no registry and no CI pipeline yet.
 | | Local development | VM (production) |
 |---|---|---|
 | Postgres | `compose.dev.yaml` (`make db-up`), published on `127.0.0.1:5432` | `compose.yaml` service, published only on the VM's loopback (`127.0.0.1:5432`) |
-| api, worker | `make run-api`, `make run-worker` on the host (uv) | `compose.yaml` services built from `docker/app.Dockerfile` |
+| api, worker, chat | `make run-api`, `make run-worker`, `make run-chat` on the host (uv) | `compose.yaml` services built from `docker/app.Dockerfile` |
 | sandbox | `make run-sandbox` (socket `data/sandbox.sock`) | `compose.yaml` service from the app image, `network_mode: none` |
 | Bootstrap settings | `.env` at the repository root (from `.env.example`) | `/srv/repo-digest/.env` (`chmod 600`) |
 | Secrets | `configuration` table in the dev database | `configuration` table on the VM ([ADR 0005](adr/0005-secrets-in-configuration-table.md)) |
@@ -30,6 +30,7 @@ Network exposure (security groups, firewall) is managed by the operator.
 | api | 256 MiB | |
 | worker | 1.5 GiB | git, HTTP, LLM calls; one clone and two fetches at a time ([ADR 0002](adr/0002-git-mirrors-for-history-and-diffs.md)) |
 | sandbox | 768 MiB | ripgrep under `prlimit`, 1 CPU, 256 PIDs, per-call timeouts and output caps |
+| chat | 512 MiB | Telegram polling, questions (GLM), commands; reads `data/` read-only |
 | OS + page cache | ~0.8 GiB | swap absorbs peaks |
 
 - **Disk:** the 60 GB data disk (ext4, label `repo-digest`) is mounted at
@@ -65,6 +66,7 @@ POSTGRES_USER=repo_digest
 POSTGRES_PASSWORD=<openssl rand -hex 24>
 POSTGRES_DB=repo_digest
 API_DATABASE_PASSWORD=<openssl rand -hex 24>   # login role of the api service
+CHAT_DATABASE_PASSWORD=<openssl rand -hex 24>  # login role of the chat service (RLS)
 READONLY_DATABASE_PASSWORD=<openssl rand -hex 24>  # optional: read-only role for operators
 API_BIND=127.0.0.1                             # 0.0.0.0 publishes the API
 API_PORT=8000
@@ -75,9 +77,10 @@ API_PORT=8000
 | Service | Published ports | Mounts | Database role | Configuration it can read |
 |---|---|---|---|---|
 | `postgres` | `127.0.0.1:5432` | `postgres/` | owner | |
-| `migrate` | none | none | owner | runs `alembic upgrade head`, `repo-digest-manage ensure-api-role` and `ensure-readonly-role`, then exits; api and worker start only after it succeeded |
+| `migrate` | none | none | owner | runs `alembic upgrade head`, `repo-digest-manage ensure-api-role`, `ensure-chat-role` and `ensure-readonly-role`, then exits; api, worker and chat start only after it succeeded |
 | `api` | `${API_BIND}:${API_PORT}` | none | `repo_digest_api` (member of `digest_api`) | `api_configuration` view: `GITHUB_TOKEN`, `TELEGRAM_BOT_TOKEN`, `IMPORT_MODEL_DEFAULT` |
 | `worker` | none | `data/` read-write, sandbox socket | owner | all of `configuration` |
+| `chat` | none | `data/` read-only, sandbox socket | `repo_digest_chat` (member of `digest_chat`): sees one chat's rows at a time (row-level security, ADR 0016), writes only chat tables | `chat_configuration` view: `CHAT_*`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ADMIN_CHAT_ID`, `GITHUB_TOKEN`, the GLM keys; re-read every minute |
 | `sandbox` | none (`network_mode: none`) | `data/workspaces/` read-only, sandbox socket | none | none: no credentials, read-only root filesystem, all capabilities dropped |
 
 Ports published by Docker bypass host firewalls such as ufw. Restrict exposure
@@ -129,12 +132,42 @@ sudo docker compose --env-file ../.env run --rm -T migrate repo-digest-manage ch
 sudo docker compose --env-file ../.env restart api worker   # configuration is read at startup
 ```
 
+The chat service re-reads its keys every minute, so `CHAT_*` values (for example
+`CHAT_ANSWER_TIMEOUT_SECONDS` or `CHAT_ENABLED=false`) apply without a restart.
+
 Required: `GITHUB_TOKEN` (fine-grained, public repositories read-only),
 `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ADMIN_CHAT_ID`, and for guides `GLM_BASE_URL` and
 `GLM_API_KEY` (or `ANTHROPIC_API_KEY` for subscriptions importing with Opus). The other keys are optional; see
 `WorkerConfig` in `src/repo_digest/config.py` (collection tunables:
 `MAX_CONCURRENT_CLONES`, `MAX_CONCURRENT_FETCHES`, `MIN_FREE_DISK_MB`,
-`GITHUB_CONCURRENCY`, `NOISE_MAX_FILE_KB`, `CI_GLOBS`, `TEST_GLOBS`).
+`GITHUB_CONCURRENCY`, `NOISE_MAX_FILE_KB`, `CI_GLOBS`, `TEST_GLOBS`; chat keys:
+`ChatConfig`, for example `CHAT_GITHUB_TOKEN` for questions, `CHAT_CONCURRENCY`,
+`CHAT_TOOL_BUDGET`, `CHAT_GITHUB_QUOTA_RESERVE`).
+
+## The chat service
+
+- **One poller per bot token.** Telegram delivers updates to one `getUpdates`
+  client; a second one gets 409 Conflict. Before polling the bot from a workstation
+  (`make run-chat`), stop the VM's service and start it again afterwards:
+
+  ```bash
+  cd /srv/repo-digest/app
+  sudo docker compose --env-file ../.env stop chat     # before polling locally
+  sudo docker compose --env-file ../.env start chat    # afterwards
+  ```
+
+  Local runs set `CHAT_ONLY_CHATS` (bootstrap, in `.env`) to the test group's chat id
+  so they never answer anywhere else.
+- **Switch off** with `make vm-config KEY=CHAT_ENABLED` (value `false`): within a
+  minute addressed messages are dropped unanswered; digests are untouched.
+- **Chat-only deploys** leave the worker running (migrations must stay compatible
+  with it): `DEPLOY_SERVICES="migrate chat" make deploy`.
+- **Privacy mode.** With BotFather privacy mode on, Telegram always delivers
+  commands and replies to the bot; if plain @mentions do not arrive, disable it
+  (`/setprivacy` → Disable, then remove and re-add the bot in each group) or make the
+  bot an admin of the group.
+- Questions and their statistics are in `chat_questions` (readable as
+  `repo_digest_readonly`); messages are not readable by that role.
 
 ## Running a digest on demand
 

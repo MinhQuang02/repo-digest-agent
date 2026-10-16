@@ -141,3 +141,78 @@ async def test_admin_notifier_swallows_failures(client: TelegramClient) -> None:
 
 def test_escape_html() -> None:
     assert escape_html("a < b && c > d") == "a &lt; b &amp;&amp; c &gt; d"
+
+
+@respx.mock
+async def test_replies_and_plain_text(client: TelegramClient) -> None:
+    route = respx.post(f"{BASE}/sendMessage").respond(
+        json={"ok": True, "result": {"message_id": 43}}
+    )
+
+    await client.send_message(-1001, "a <b", reply_to=9, html=False)
+
+    payload = json.loads(route.calls.last.request.content)
+    assert payload["reply_parameters"] == {"message_id": 9, "allow_sending_without_reply": True}
+    assert "parse_mode" not in payload
+
+
+@respx.mock
+async def test_an_unchanged_edit_is_not_an_error(client: TelegramClient) -> None:
+    route = respx.post(f"{BASE}/editMessageText").mock(
+        side_effect=[
+            httpx.Response(200, json={"ok": True, "result": True}),
+            error(400, "Bad Request: message is not modified: specified new message content"),
+            error(400, "Bad Request: message to edit not found"),
+        ]
+    )
+
+    await client.edit_message_text(-1001, 5, "<b>x</b>")
+    await client.edit_message_text(-1001, 5, "<b>x</b>")
+    with pytest.raises(TelegramError, match="message to edit not found"):
+        await client.edit_message_text(-1001, 5, "<b>y</b>")
+    assert json.loads(route.calls[0].request.content)["parse_mode"] == "HTML"
+
+
+@respx.mock
+async def test_long_polling_waits_longer_than_telegram(client: TelegramClient) -> None:
+    route = respx.post(f"{BASE}/getUpdates").respond(
+        json={"ok": True, "result": [{"update_id": 3, "message": {}}]}
+    )
+
+    updates = await client.get_updates(3, wait=50, allowed_updates=["message"])
+
+    assert updates == [{"update_id": 3, "message": {}}]
+    request = route.calls.last.request
+    assert json.loads(request.content) == {
+        "timeout": 50,
+        "allowed_updates": ["message"],
+        "offset": 3,
+    }
+    assert request.extensions["timeout"]["read"] == 70.0
+
+
+@respx.mock
+async def test_member_status_commands_and_webhook(client: TelegramClient) -> None:
+    member = respx.post(f"{BASE}/getChatMember").respond(
+        json={"ok": True, "result": {"status": "creator"}}
+    )
+    commands = respx.post(f"{BASE}/setMyCommands").respond(json={"ok": True, "result": True})
+    webhook = respx.post(f"{BASE}/deleteWebhook").respond(json={"ok": True, "result": True})
+    action = respx.post(f"{BASE}/sendChatAction").respond(json={"ok": True, "result": True})
+
+    assert await client.member_status(-1001, 42) == "creator"
+    await client.set_my_commands([("help", "Hướng dẫn")])
+    await client.delete_webhook()
+    await client.send_chat_action(-1001, thread_id=7)
+
+    assert json.loads(member.calls.last.request.content) == {"chat_id": -1001, "user_id": 42}
+    assert json.loads(commands.calls.last.request.content) == {
+        "commands": [{"command": "help", "description": "Hướng dẫn"}],
+        "scope": {"type": "all_group_chats"},
+    }
+    assert json.loads(webhook.calls.last.request.content) == {"drop_pending_updates": False}
+    assert json.loads(action.calls.last.request.content) == {
+        "chat_id": -1001,
+        "action": "typing",
+        "message_thread_id": 7,
+    }

@@ -7,8 +7,8 @@ changes, and force-pushes that rewrote history.
 
 > **Status:** pre-alpha. Phases P1–P3 are done and P4 (digests) is in its live
 > evaluation: subscriptions get their daily Vietnamese digest, and the project
-> guide is updated after each one (see the
-> [roadmap](docs/architecture.md#16-roadmap)).
+> guide is updated after each one. Phase C adds the chat agent, evaluated together
+> with P4 (see the [roadmap](docs/architecture.md#17-roadmap)).
 
 ## Features
 
@@ -25,6 +25,10 @@ changes, and force-pushes that rewrote history.
   significant fixes. Everything else becomes a single count with a compare link.
 - **Independent subscriptions.** Each (repository, chat) pair has its own
   mirror, guide, checkpoints and schedule.
+- **Ask the bot.** Members @mention the bot to ask about the group's repositories:
+  the digests, the code at the last sync, history, issues and pull requests. Admins
+  manage the group's subscriptions with commands (`/subscribe`, `/schedule`, …).
+  Each group sees only its own repositories, enforced below the model.
 
 ## Architecture
 

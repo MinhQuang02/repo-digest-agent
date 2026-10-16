@@ -76,6 +76,16 @@ class RunResult(StrEnum):
     SKIPPED = "skipped"
 
 
+class QuestionState(StrEnum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    ANSWERED = "answered"
+    TIMED_OUT = "timed_out"  # no answer within CHAT_ANSWER_TIMEOUT_SECONDS
+    FAILED = "failed"  # the agent failed, or the model did not answer
+    REFUSED = "refused"  # the group's queue was full ("busy")
+    STALE = "stale"  # too old when processing started (after an outage)
+
+
 def _values(enum: type[StrEnum]) -> str:
     return ", ".join(f"'{member.value}'" for member in enum)
 
@@ -132,6 +142,9 @@ class Subscription(Base):
     # Last HEAD fetched into the mirror by a sync, and when it was read (§7, invariant 1).
     head_sha: Mapped[str | None] = mapped_column(Text)
     head_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Workspace of the last synced HEAD that the chat agent reads (ADR 0017):
+    # {"name", "sha", "created_at"}; written by the worker only.
+    live_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = _now()
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
@@ -423,3 +436,139 @@ class Delivery(Base):
     text: Mapped[str] = mapped_column(Text)
     message_id: Mapped[int | None] = mapped_column(BigInteger)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+# Chat service (phase C). Every row belongs to one Telegram chat; the chat
+# service's role sees only the rows of the chat it is working for (ADR 0016).
+
+
+class Chat(Base):
+    """A Telegram group the bot was added to."""
+
+    __tablename__ = "chats"
+
+    chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    type: Mapped[str] = mapped_column(Text)  # group, supergroup
+    title: Mapped[str | None] = mapped_column(Text)
+    is_forum: Mapped[bool] = mapped_column(Boolean, default=False)
+    # The bot's status: member, administrator, left, kicked, migrated.
+    bot_status: Mapped[str] = mapped_column(Text)
+    added_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    settings: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class ChatMessage(Base):
+    """A message that addressed the bot, or one of its answers: the group's memory."""
+
+    __tablename__ = "chat_messages"
+    __table_args__ = (
+        CheckConstraint("role IN ('user', 'assistant')", name="role"),
+        UniqueConstraint("chat_id", "message_id", "role", name="uq_chat_messages_message"),
+        Index("ix_chat_messages_chat", "chat_id", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    chat_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("chats.chat_id", ondelete="CASCADE")
+    )
+    thread_id: Mapped[int | None] = mapped_column(BigInteger)
+    message_id: Mapped[int] = mapped_column(BigInteger)  # Telegram's (the first, for answers)
+    reply_to_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    sender_id: Mapped[int | None] = mapped_column(BigInteger)
+    sender_name: Mapped[str | None] = mapped_column(Text)
+    sender_username: Mapped[str | None] = mapped_column(Text)
+    role: Mapped[str] = mapped_column(Text)
+    text: Mapped[str] = mapped_column(Text)
+    for_user_id: Mapped[int | None] = mapped_column(BigInteger)  # whom an answer is for
+    question_id: Mapped[int | None] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ChatQuestion(Base):
+    """One question to the agent, from arrival to answer, with its statistics."""
+
+    __tablename__ = "chat_questions"
+    __table_args__ = (
+        CheckConstraint(f"state IN ({_values(QuestionState)})", name="state"),
+        UniqueConstraint("chat_id", "message_id", name="uq_chat_questions_message"),
+        Index(
+            "ix_chat_questions_open",
+            "chat_id",
+            "id",
+            postgresql_where=text("state IN ('queued', 'running')"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    chat_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("chats.chat_id", ondelete="CASCADE")
+    )
+    thread_id: Mapped[int | None] = mapped_column(BigInteger)
+    asker_id: Mapped[int] = mapped_column(BigInteger)
+    asker_name: Mapped[str] = mapped_column(Text)
+    asker_username: Mapped[str | None] = mapped_column(Text)
+    anonymous_admin: Mapped[bool] = mapped_column(Boolean, default=False)
+    message_id: Mapped[int] = mapped_column(BigInteger)
+    reply_to_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    # Text of the bot's message the question replies to (kept for crash recovery).
+    reply_to_text: Mapped[str | None] = mapped_column(Text)
+    placeholder_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    state: Mapped[str] = mapped_column(Text, default=QuestionState.QUEUED)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    answer_message_ids: Mapped[list[int]] = mapped_column(JSONB, default=list)
+    # tokens, cached tokens, requests, tool calls, seconds, GitHub requests, attempts
+    stats: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    error: Mapped[str | None] = mapped_column(Text)
+
+
+class ChatMemory(Base):
+    """A group's rolling summary of the turns folded out of the verbatim history."""
+
+    __tablename__ = "chat_memory"
+
+    chat_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("chats.chat_id", ondelete="CASCADE"), primary_key=True
+    )
+    summary: Mapped[str] = mapped_column(Text, default="")
+    # chat_messages.id up to which turns are folded into the summary.
+    covers_message_id: Mapped[int] = mapped_column(BigInteger, default=0)
+    version: Mapped[int] = mapped_column(Integer, default=0)
+    tokens: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class ChatMember(Base):
+    """A member who addressed the bot, and what the bot learned about them."""
+
+    __tablename__ = "chat_members"
+
+    chat_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("chats.chat_id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    display_name: Mapped[str] = mapped_column(Text)
+    username: Mapped[str | None] = mapped_column(Text)
+    profile: Mapped[str] = mapped_column(Text, default="")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class TelegramState(Base):
+    """Small values of the chat service, such as the update offset of long polling."""
+
+    __tablename__ = "telegram_state"
+
+    key: Mapped[str] = mapped_column(Text, primary_key=True)
+    value: Mapped[Any] = mapped_column(JSONB)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )

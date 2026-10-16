@@ -9,7 +9,13 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    RetryPromptPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.settings import ModelSettings
@@ -169,3 +175,92 @@ async def sandbox_service(workspaces: Path) -> AsyncIterator[SandboxClient]:
         yield SandboxClient(socket, timeout=10)
     finally:
         task.cancel()
+
+
+class ScriptedChatModel:
+    """A streamed GLM stand-in for the chat agent.
+
+    The first request of a question calls the tools in ``calls`` (all in one turn,
+    like parallel tool calls), then the next request answers with the next text of
+    ``answers`` (the last one repeats). Tool results are kept in ``results``. A
+    compaction request gets ``summary`` and one profile per member it names.
+    Knobs: ``hang`` (a silent endpoint), ``down`` (refused requests), ``fail_runs``
+    (runs that fail before one succeeds), ``delay`` (seconds per request).
+    """
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, object]]] = []
+        self.answers: list[str] = ["Đây là câu trả lời ngắn."]
+        self.summary = "The group asked about the sampler."
+        self.profile = "Asks about the sampler; prefers Vietnamese."
+        self.results: list[str] = []
+        self.prompts: list[str] = []  # the last user prompt of each question run
+        self.histories: list[list[ModelMessage]] = []
+        self.requests: Counter[str] = Counter()
+        self.hang = False
+        self.down = False
+        self.fail_runs = 0
+        self.delay = 0.0
+        self.gate: asyncio.Event | None = None
+
+    def factory(self) -> Callable[[str], tuple[Model, ModelSettings, str]]:
+        return lambda kind: (FunctionModel(stream_function=self.stream), {}, f"scripted {kind}")
+
+    async def stream(
+        self, messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | DeltaToolCalls]:
+        if self.hang:
+            await asyncio.sleep(3600)
+        if self.down:
+            self.requests["refused"] += 1
+            raise ConnectionError("model unreachable")
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if self.gate is not None:
+            await self.gate.wait()
+        last = _last_prompt(messages)
+        if last == PROBE_PROMPT:
+            self.requests["probe"] += 1
+            yield "OK"
+            return
+        if "<transcript>" in last:
+            self.requests["compaction"] += 1
+            members = re.findall(r'"member_id": (\d+)', last)
+            yield _final(info, {
+                "summary": self.summary,
+                "profiles": [{"user_id": int(m), "profile": self.profile}
+                             for m in dict.fromkeys(members)],
+            })  # fmt: skip
+            return
+        tail = messages[-1]
+        returned = [
+            p for p in getattr(tail, "parts", [])
+            if isinstance(p, ToolReturnPart | RetryPromptPart)
+        ]  # fmt: skip
+        if not returned:
+            self.requests["question"] += 1
+            self.prompts.append(last)
+            self.histories.append(list(messages[:-1]))
+            if self.fail_runs > 0:
+                self.fail_runs -= 1
+                raise RuntimeError("scripted run failure")
+            if self.calls:
+                yield {
+                    index: DeltaToolCall(name, json.dumps(args), tool_call_id=f"c{index}")
+                    for index, (name, args) in enumerate(self.calls)
+                }
+                return
+        else:
+            self.results += [str(getattr(p, "content", p)) for p in returned]
+        self.requests["answer"] += 1
+        answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        yield answer
+
+
+def _last_prompt(messages: list[ModelMessage]) -> str:
+    for message in reversed(messages):
+        if isinstance(message, ModelRequest):
+            for part in message.parts:
+                if isinstance(part, UserPromptPart) and isinstance(part.content, str):
+                    return part.content
+    return ""
