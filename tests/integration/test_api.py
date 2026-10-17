@@ -9,11 +9,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from repo_digest.api.app import create_app
 from repo_digest.api.services import ApiServices
-from repo_digest.config import ApiConfig
 from repo_digest.github.client import GitHubClient
 from repo_digest.storage.models import Job, JobKind, JobState, Subscription, SubscriptionStatus
 from repo_digest.telegram.client import TelegramClient
 from tests.integration.conftest import (
+    API_CONFIG,
+    API_LOGIN,
     BOT_TOKEN,
     GITHUB_API,
     REPO_JSON,
@@ -44,14 +45,14 @@ async def client(
         sessions=sessions,
         github=GitHubClient("github_pat_test", sleep=_no_sleep, max_wait=1),
         telegram=TelegramClient(BOT_TOKEN, sleep=_no_sleep, max_wait=1),
-        config=ApiConfig(github_token="gh", telegram_bot_token=BOT_TOKEN),  # type: ignore[arg-type]
+        config=API_CONFIG,
         clock=clock,
     )
     app = create_app(services)
     app.state.services = services  # ASGITransport does not run the lifespan
     mock_http.route(host="test").pass_through()
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
+        transport=httpx.ASGITransport(app=app), base_url="http://test", auth=API_LOGIN
     ) as http:
         yield http
     await services.aclose()
@@ -286,3 +287,22 @@ async def test_rebaseline_with_a_model(
         job = await session.get(Job, response.json()["id"])
     assert job is not None
     assert (job.kind, job.payload) == (JobKind.REBASELINE, {"model": "opus"})
+
+
+async def test_a_request_with_wrong_credentials_changes_nothing(
+    client: httpx.AsyncClient, sessions: async_sessionmaker[AsyncSession], github_ok: respx.Route
+) -> None:
+    sub = await add_subscription(sessions)
+    wrong = ("operator", "guess")
+
+    responses = [
+        await client.post("/subscriptions", json=BODY, auth=wrong),
+        await client.delete(f"/subscriptions/{sub.id}", auth=wrong),
+        await client.post(f"/subscriptions/{sub.id}/run", auth=("", "")),
+    ]
+
+    assert [r.status_code for r in responses] == [401, 401, 401]
+    assert not github_ok.called  # refused before any check or write
+    async with sessions() as session:
+        assert await session.get(Subscription, sub.id) is not None
+        assert await session.scalar(select(func.count()).select_from(Job)) == 0

@@ -324,10 +324,24 @@ class GitHubClient:
     # Generic reads (the chat agent's live tools)
 
     async def get_json(
-        self, path: str, *, params: dict[str, Any] | None = None, accept: str | None = None
+        self,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        accept: str | None = None,
+        within: tuple[str, ...] = (),
     ) -> Any:
-        """A GET under ``/repos/…`` or ``/search/…``; the path is built by the caller."""
+        """A GET under ``/repos/…`` or ``/search/…``; the path is built by the caller.
+
+        With ``within``, a redirect (a transferred issue, say) that ends outside those
+        path prefixes is refused as not found.
+        """
         response = await self._get(path, params=params, accept=accept)
+        final = response.url.path.lower().rstrip("/")
+        if within and not any(
+            final == prefix.lower() or final.startswith(prefix.lower() + "/") for prefix in within
+        ):
+            raise NotFoundError(f"{path} moved to {response.url.path}, outside the repository")
         return response.json()
 
     # GraphQL

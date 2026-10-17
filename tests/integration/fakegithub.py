@@ -41,6 +41,7 @@ class FakeGitHub:
         self.issues: dict[int, dict[str, Any]] = {}  # number -> issue (pull requests too)
         self.comments: dict[int, list[dict[str, Any]]] = {}
         self.reviews: dict[int, list[dict[str, Any]]] = {}
+        self.transferred: dict[int, str] = {}  # issue number -> where GitHub redirects
         base = f"{API_URL}/repos/{owner}/{name}"
         router.get(f"{API_URL}/search/issues").mock(side_effect=self._search)
         router.get(url__regex=rf"^{re.escape(base)}/issues/(?P<n>\d+)$").mock(
@@ -225,6 +226,8 @@ class FakeGitHub:
         return httpx.Response(200, json={"total_count": len(items), "items": items})
 
     def _issue(self, request: httpx.Request, n: str) -> httpx.Response:
+        if int(n) in self.transferred:
+            return httpx.Response(301, headers={"Location": self.transferred[int(n)]})
         if int(n) not in self.issues:
             return httpx.Response(404, json={"message": "Not Found"})
         return httpx.Response(200, json=self.issues[int(n)])

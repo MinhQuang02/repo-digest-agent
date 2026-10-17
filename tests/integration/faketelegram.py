@@ -6,7 +6,9 @@ Telegram does. Sent and edited messages are recorded with the ids Telegram would
 give them.
 """
 
+import asyncio
 import json
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
@@ -16,7 +18,7 @@ import respx
 from repo_digest.telegram.client import API_URL
 
 BOT_ID = 777
-BOT_USERNAME = "repo_digest_bot"
+BOT_USERNAME = "digest_test_bot"
 ALICE_ID, BOB_ID = 501, 502
 ALICE: dict[str, Any] = {
     "id": ALICE_ID,
@@ -36,19 +38,24 @@ class FakeTelegram:
         self.actions = 0
         self.statuses: dict[tuple[int, int], str] = {}  # (chat, user) -> status
         self.refuse_html = False  # every HTML message is refused once ("can't parse")
+        self.forbidden = 0  # this many next sends and edits are refused (403, no rights)
+        self.calls: list[str] = []  # the methods called, in order
+        self.action_latency = 0.0  # seconds a "typing" action takes to answer
+        self.unfinished = 0  # calls the client gave up on while Telegram had them
         self.next_message_id = 1000
         self.next_update_id = 1
         self.polls: list[int | None] = []  # the offset of each getUpdates
-        for method, handler in {
+        handlers: dict[str, Callable[[httpx.Request], Any]] = {
             "getMe": self._me,
             "getUpdates": self._get_updates,
             "sendMessage": self._send,
             "editMessageText": self._edit,
-            "sendChatAction": self._action,
+            "sendChatAction": self._action,  # async: it can take a while
             "getChatMember": self._member,
             "setMyCommands": self._ok,
             "deleteWebhook": self._ok,
-        }.items():
+        }
+        for method, handler in handlers.items():
             router.post(f"{self.base}/{method}").mock(side_effect=handler)
 
     # Scripting
@@ -85,7 +92,7 @@ class FakeTelegram:
         return message_id
 
     def mention(self, chat_id: int, question: str, *, at: datetime, **kwargs: Any) -> int:
-        """``@repo_digest_bot <question>``."""
+        """``@digest_test_bot <question>``."""
         handle = f"@{BOT_USERNAME}"
         entity = {"type": "mention", "offset": 0, "length": len(handle)}
         return self.message(chat_id, f"{handle} {question}", at=at, entities=[entity], **kwargs)
@@ -142,7 +149,17 @@ class FakeTelegram:
         pending = [u for u in self.updates if offset is None or u["update_id"] >= offset]
         return _ok(pending)
 
+    def _forbid(self) -> httpx.Response | None:
+        if self.forbidden <= 0:
+            return None
+        self.forbidden -= 1
+        body = {"ok": False, "error_code": 403, "description": "Forbidden: not enough rights"}
+        return httpx.Response(403, json=body)
+
     def _send(self, request: httpx.Request) -> httpx.Response:
+        self.calls.append("sendMessage")
+        if (refused := self._forbid()) is not None:
+            return refused
         payload = json.loads(request.content)
         if self.refuse_html and payload.get("parse_mode") == "HTML":
             return httpx.Response(
@@ -159,6 +176,9 @@ class FakeTelegram:
         return _ok({"message_id": payload["message_id"]})
 
     def _edit(self, request: httpx.Request) -> httpx.Response:
+        self.calls.append("editMessageText")
+        if (refused := self._forbid()) is not None:
+            return refused
         payload = json.loads(request.content)
         if self.refuse_html and payload.get("parse_mode") == "HTML":
             return httpx.Response(
@@ -168,8 +188,12 @@ class FakeTelegram:
         self.edits.append(payload)
         return _ok(True)
 
-    def _action(self, request: httpx.Request) -> httpx.Response:
+    async def _action(self, request: httpx.Request) -> httpx.Response:
+        self.calls.append("sendChatAction")
         self.actions += 1
+        self.unfinished += 1
+        await asyncio.sleep(self.action_latency)
+        self.unfinished -= 1
         return _ok(True)
 
     def _member(self, request: httpx.Request) -> httpx.Response:

@@ -71,7 +71,10 @@ class CheckpointOut(BaseModel):
 
 
 class RunOut(BaseModel):
-    kind: str = Field(description="`import`, `sync`, `digest` or `rebaseline`.")
+    kind: str = Field(
+        description="`import`, `sync`, `digest`, `rebaseline` or `guide_update` (after a "
+        "digest is delivered, the project guide catches up)."
+    )
     result: str | None = Field(description="`ok`, `skipped` or `failed`; null while running.")
     started_at: datetime
     finished_at: datetime | None

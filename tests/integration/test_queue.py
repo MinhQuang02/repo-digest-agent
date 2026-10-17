@@ -5,7 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from repo_digest.scheduler import queue
-from repo_digest.storage.models import Job, JobKind, JobState
+from repo_digest.storage.models import Checkpoint, Job, JobKind, JobState
 from tests.integration.conftest import Clock, add_subscription
 
 
@@ -141,3 +141,51 @@ async def test_expired_leases_are_requeued(
         requeued = await session.get(Job, job.id)
         assert requeued is not None
         assert requeued.state == JobState.QUEUED
+
+
+async def test_quiet_digests_go_before_the_ones_with_new_commits(
+    sessions: async_sessionmaker[AsyncSession], clock: Clock
+) -> None:
+    busy = await add_subscription(sessions, head_sha="b" * 40)
+    quiet = await add_subscription(sessions, chat_id=-1002, head_sha="c" * 40)
+    never_synced = await add_subscription(sessions, chat_id=-1003)
+    async with sessions() as session, session.begin():
+        for sub, sha in ((busy, "a" * 40), (quiet, "c" * 40), (never_synced, "d" * 40)):
+            session.add(Checkpoint(subscription_id=sub.id, seq=0, sha=sha, observed_at=clock()))
+        await session.flush()
+        session.add(Checkpoint(subscription_id=busy.id, seq=1, sha="b" * 39 + "0",
+                               observed_at=clock()))  # fmt: skip
+        for sub in (busy, never_synced, quiet):  # busy is the oldest job
+            await queue.enqueue(session, sub.id, JobKind.DIGEST, scheduled_at=clock())
+
+    order = []
+    for _ in range(3):
+        async with sessions() as session, session.begin():
+            job = await queue.claim(session, "w1", clock())
+        assert job is not None
+        order.append(job.subscription_id)
+
+    assert order == [quiet.id, busy.id, never_synced.id]
+
+
+async def test_guide_updates_come_last_and_can_be_held_back(
+    sessions: async_sessionmaker[AsyncSession], clock: Clock
+) -> None:
+    a = await add_subscription(sessions)
+    b = await add_subscription(sessions, chat_id=-1002)
+    async with sessions() as session, session.begin():
+        await queue.enqueue(session, a.id, JobKind.GUIDE_UPDATE, scheduled_at=clock())
+        await queue.enqueue(
+            session, b.id, JobKind.SYNC, scheduled_at=clock() + timedelta(seconds=1)
+        )
+
+    later = clock() + timedelta(seconds=1)
+    async with sessions() as session, session.begin():
+        first = await queue.claim(session, "w1", later)
+    assert first is not None
+    assert first.kind == JobKind.SYNC  # though the guide update was queued first
+    async with sessions() as session, session.begin():
+        assert await queue.claim(session, "w1", later, exclude=[JobKind.GUIDE_UPDATE]) is None
+        update = await queue.claim(session, "w1", later)
+    assert update is not None
+    assert update.kind == JobKind.GUIDE_UPDATE

@@ -8,8 +8,10 @@
   resuming the subscription), then runs the LLM-free collection
   (``tracking.collect.sync_repository``) and refreshes the live snapshot of the
   synced HEAD that the chat agent reads (``jobs.live``, ADR 0017);
-- digest: collection, group analyses, composition, delivery and ack, then the
-  guide update (``digest.pipeline``);
+- digest: collection, group analyses, composition, delivery and ack, which queues
+  the guide update (``digest.pipeline``);
+- guide_update: the guide catches up with the acknowledged digests, after the due
+  digests (ADR 0009, ADR 0018);
 - rebaseline: builds a new guide at the checkpoint SHA in staging (ADR 0009) and
   swaps it in with one transaction.
 
@@ -139,6 +141,8 @@ async def handle(services: Services, job: Job) -> Outcome:
             return await run_digest(services, job)
         case JobKind.REBASELINE:
             return await run_rebaseline(services, job)
+        case JobKind.GUIDE_UPDATE:
+            return await run_guide_update(services, job)
         case _:
             raise ValueError(f"unknown job kind {job.kind!r}")
 
@@ -422,6 +426,15 @@ async def run_digest(services: Services, job: Job) -> Outcome:
     details = await pipeline(services, job, start)
     if details is None:
         return skipped("subscription is not active")
+    return Outcome(RunResult.OK, details)
+
+
+async def run_guide_update(services: Services, job: Job) -> Outcome:
+    from repo_digest.digest.pipeline import run_guide_update as pipeline
+
+    details = await pipeline(services, job)
+    if details is None:
+        return skipped("subscription is neither active nor paused")
     return Outcome(RunResult.OK, details)
 
 

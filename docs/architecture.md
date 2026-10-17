@@ -25,7 +25,7 @@ admins manage its subscriptions with commands (§13).
 | Guide rebuild | Only on demand (`POST /subscriptions/{id}/rebaseline`) |
 | Cost | Guide quality takes priority over cost: no cost ceiling; limits exist only to stop runaway agent loops |
 | GitHub access | git over HTTPS for history, trees and file contents ([ADR 0002](adr/0002-git-mirrors-for-history-and-diffs.md)); REST/GraphQL for repository metadata, activity, pull requests, releases and cross-checks |
-| Security | Internal API without authentication; network exposure of the VM is handled by the operator. Everything reached from Telegram is authorized per group, below the model ([ADR 0016](adr/0016-per-chat-authorization.md)). Read-only code tools run in a network-less sandbox ([ADR 0004](adr/0004-persistent-network-less-sandbox-service.md)) |
+| Security | Internal API behind HTTP basic authentication ([ADR 0019](adr/0019-http-basic-auth-for-the-api.md)); network exposure of the VM (TLS included) is handled by the operator. Everything reached from Telegram is authorized per group, below the model ([ADR 0016](adr/0016-per-chat-authorization.md)). Read-only code tools run in a network-less sandbox ([ADR 0004](adr/0004-persistent-network-less-sandbox-service.md)) |
 | Deployment | One VM, Docker Compose ([deployment.md](deployment.md)) |
 
 ## 2. Components
@@ -113,7 +113,8 @@ time (per-subscription lock). Jobs run only for `ACTIVE` subscriptions, except
 |---|---|---|---|
 | `import` | Create, retry | Opus (or GLM) | Read `base_sha` → clone mirror → preprocess → guide agent → validate → activate |
 | `sync` | Hourly | None | Skip when HEAD is unchanged; fetch; store activity; fetch and pin commits removed by force-pushes; diffs and PR association of new commits; tag and release snapshots; ref-chain check; refresh the chat agent's live snapshot of HEAD (ADR 0017) |
-| `digest` | Cron | GLM | Catch-up sync to HEAD → write `pending` → prefilter → group analysis (map) → digest composition (reduce) → coverage check → render → send → ack → guide update → clean workspace |
+| `digest` | Cron | GLM | Catch-up sync to HEAD → write `pending` → prefilter → group analysis (map) → digest composition (reduce) → coverage check → render → send → ack (queues `guide_update`) → clean workspace |
+| `guide_update` | After an ack | GLM | Update the guide with the analyses acknowledged since its version, at the latest acknowledged HEAD (§12 step 7) |
 | `rebaseline` | Manual | Opus or GLM | Build a new guide at the **checkpoint SHA** in staging; swap it in with one transaction |
 
 - Cron validation: the minute and hour fields must be single values
@@ -124,7 +125,12 @@ time (per-subscription lock). Jobs run only for `ACTIVE` subscriptions, except
   the first unsent message
   ([ADR 0007](adr/0007-digest-retries-and-resumable-delivery.md)).
 - Concurrency is bounded by VM resources, not by LLM quotas: configurable limits
-  for concurrent jobs, git clones and git fetches.
+  for concurrent jobs (`MAX_CONCURRENT_JOBS`), git clones and git fetches.
+- Order ([ADR 0018](adr/0018-digests-first-guide-updates-last.md)): digests, imports,
+  rebaselines, syncs, then guide updates. Among due digests, those whose last synced
+  HEAD is their checkpoint (nothing to analyse, seconds) go first. Guide updates take
+  at most `MAX_CONCURRENT_JOBS - 1` slots (at least one), so a slot stays free for
+  digests and syncs while they run.
 
 ## 5. HTTP API
 
@@ -139,6 +145,13 @@ time (per-subscription lock). Jobs run only for `ACTIVE` subscriptions, except
 | `POST` | `/subscriptions/{id}/retry` | Retry a `FAILED` import |
 | `POST` | `/subscriptions/{id}/run` | For testing: run a digest now |
 | `GET` | `/healthz` | Liveness |
+
+Every endpoint but `/healthz` (the container's liveness probe), the documentation
+(`/docs`, `/redoc`, `/openapi.json`) included, needs HTTP basic authentication with
+`API_USERNAME` (default `admin`) and `API_PASSWORD` from the configuration; the api
+does not start without a password ([ADR 0019](adr/0019-http-basic-auth-for-the-api.md)).
+Basic auth sends the password in clear text: outside a trusted network, put TLS in
+front (a reverse proxy) or use an SSH tunnel.
 
 Checks on create:
 
@@ -162,7 +175,8 @@ subscription's state (for example `run` while importing) or a chat already has
 the repository, and `502` when GitHub cannot be reached.
 
 ```bash
-curl -X POST http://<host>/subscriptions -H 'Content-Type: application/json' -d '{
+curl -u "admin:$API_PASSWORD" -X POST http://<host>/subscriptions \
+  -H 'Content-Type: application/json' -d '{
   "repo_url": "https://github.com/sgl-project/sglang",
   "cron": "0 8 * * *",
   "timezone": "Asia/Ho_Chi_Minh",
@@ -451,8 +465,10 @@ through the validating `write_section` tool
   capabilities dropped, CPU/memory/PID limits, workspaces mounted read-only,
   per-call timeouts and output caps
   ([ADR 0004](adr/0004-persistent-network-less-sandbox-service.md)).
-- Credentials live only in the worker (plus the two tokens of the api); models
-  never see them, and logs redact credential-like fields.
+- Credentials live only in the worker (plus the two tokens and the basic-auth login
+  of the api); models never see them, and logs redact credential-like fields.
+- The HTTP API checks basic-auth credentials on every endpoint but `/healthz`, in
+  constant time ([ADR 0019](adr/0019-http-basic-auth-for-the-api.md)).
 - Models have no tool that sends messages, writes files or reaches the network.
   The digest is schema output that code validates, renders as HTML and sends.
 - Repository content is always wrapped in markers that label it as data.
@@ -527,11 +543,15 @@ message type.
    at once, the admin channel is told at once and the chat from the second attempt.
 6. Messages are stored in `deliveries`, sent one by one, then the checkpoint
    advances in the same transaction that marks the digest acknowledged.
-7. Guide update with the analyses acknowledged since the current guide version:
+7. Guide update, a `guide_update` job queued in the ack transaction when analyses
+   are newer than the guide, run after the due digests
+   ([ADR 0018](adr/0018-digests-first-guide-updates-last.md)): with the analyses
+   acknowledged since the current guide version, at the latest acknowledged HEAD,
    "recent major changes" is rewritten, at most two other sections are replaced
    and only when they became wrong (an optional `GUIDE_UPDATE_TIMEOUT_SECONDS`,
-   none by default). A failure leaves `guide_sha` behind and is reported to the
-   admin channel; the next update covers the range.
+   none by default). A failed job is retried (1, 5, 15 min), then reported to the
+   admin channel; it only leaves `guide_sha` behind, and the next update covers the
+   range.
 8. Retries: 15 min, 30 min, 1 h, 2 h, 4 h, … until an hour before the next run.
 - System errors, pause/resume notices and a daily heartbeat go to the admin
   channel.
@@ -660,12 +680,14 @@ the bot is a member (checked live), so the operator turns it off (BotFather
 `<repo>` is `owner/name`, `name` or the subscription id, resolved only among the
 group's subscriptions; the chat and topic come from the update. Admins are the
 group's creator, administrators and anonymous admins (`getChatMember`, cached).
-Commands are registered with `setMyCommands` for group chats.
+Commands are registered with `setMyCommands` for group chats. Writes call the api
+with its basic-auth login (`API_USERNAME`, `API_PASSWORD`); a refused login is
+logged, noted to the admin channel and answered as "API unavailable".
 
 ### 13.7 Configuration
 
-The chat service reads the `chat_configuration` view (its `CHAT_*` keys and the
-Telegram, GitHub and GLM keys) and re-reads it every minute; `CHAT_ENABLED=false`
+The chat service reads the `chat_configuration` view (its `CHAT_*` keys, the
+Telegram, GitHub and GLM keys and the api login) and re-reads it every minute; `CHAT_ENABLED=false`
 stops answering within a minute. Keys and defaults: `ChatConfig` in `config.py`.
 
 ## 14. Storage
@@ -728,10 +750,10 @@ Metrics and dashboards are phase P5.
 
 ```text
 src/repo_digest/
-  api/         FastAPI app (Swagger UI at /docs), routes, schemas
+  api/         FastAPI app (Swagger UI at /docs), basic auth, routes, schemas
   scheduler/   cron schedules, planner (digests on cron, hourly syncs), job queue
-  jobs/        job handlers: import, sync, digest (delegates), rebaseline; live
-               snapshots for the chat agent (live.py)
+  jobs/        job handlers: import, sync, digest and guide update (delegate),
+               rebaseline; live snapshots for the chat agent (live.py)
   github/      REST/GraphQL client: one queue, rate limits, ETag, retries
   gitmirror/   per-subscription git mirrors: clone, fetch, history, diffs, snapshots
   tracking/    LLM-free collection: activity, force-pushes, diffs, noise, PR

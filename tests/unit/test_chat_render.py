@@ -109,6 +109,7 @@ def test_answer_checks() -> None:
     assert problems("  ") == ["the answer is empty: write the answer to the question"]
     assert "do not write HTML" in problems("Dùng <b>đậm</b>.")[0]
     assert problems("Ví dụ:\n```html\n<b>x</b>\n```\nXong.") == []  # HTML inside code is fine
+    assert problems("Template dùng thẻ `<div>` và `</table>` để bọc bảng.") == []
     assert "looks cut off" in problems("Các bước gồm (một, hai")[0]
     assert problems("Như sau:\n```\nx = 1\n```") == []
     long = "Một câu dài. " * 30

@@ -52,6 +52,13 @@ ROOT = Path(__file__).parents[2]
 BOT_TOKEN = "111:test-bot-token"
 TELEGRAM = f"{TELEGRAM_API}/bot{BOT_TOKEN}"
 ADMIN_CHAT = -1009000
+API_LOGIN = ("operator", "test-api-pass")
+API_CONFIG = ApiConfig.model_validate(
+    {
+        "github_token": "gh", "telegram_bot_token": BOT_TOKEN,
+        "api_username": API_LOGIN[0], "api_password": API_LOGIN[1],
+    }
+)  # fmt: skip
 REPO_JSON: dict[str, Any] = {
     "id": 123,
     "node_id": "R_123",
@@ -249,6 +256,8 @@ CHAT_ROWS = {
     "TELEGRAM_ADMIN_CHAT_ID": str(ADMIN_CHAT),
     "GITHUB_TOKEN": "github_pat_test",
     "MODEL_PROBE_PAUSE_SECONDS": "0",
+    "API_USERNAME": API_LOGIN[0],
+    "API_PASSWORD": API_LOGIN[1],
 }
 
 
@@ -287,7 +296,7 @@ async def chat_runtime(
         sessions=sessions,
         github=GitHubClient("github_pat_test", sleep=_no_sleep, max_wait=1),
         telegram=TelegramClient(BOT_TOKEN, sleep=_no_sleep, max_wait=1),
-        config=ApiConfig(github_token="gh", telegram_bot_token=BOT_TOKEN),  # type: ignore[arg-type]
+        config=API_CONFIG,
         clock=clock,
     )
     app = create_app(api_services)
@@ -297,13 +306,14 @@ async def chat_runtime(
     bot = TelegramClient(BOT_TOKEN, sleep=_no_sleep)
     github = GitHubClient("github_pat_chat", sleep=_no_sleep, max_wait=1)
     assert services.sandbox is not None
+    holder = ConfigHolder(config_from_rows(ChatConfig, CHAT_ROWS))
     yield ChatRuntime(
         sessions=chat_sessions,
         telegram=bot,
         github=github,
         sandbox=services.sandbox,
-        api=ManagementApi("http://api", http=http),
-        config=ConfigHolder(config_from_rows(ChatConfig, CHAT_ROWS)),
+        api=ManagementApi("http://api", credentials=holder.api_credentials, http=http),
+        config=holder,
         notes=AdminNotes(AdminNotifier(bot, ADMIN_CHAT)),
         data_dir=services.data_dir,
         workspaces_dir=services.workspaces_dir,

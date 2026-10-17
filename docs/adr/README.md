@@ -24,3 +24,5 @@ and the old record's status is updated to point at it.
 | [0015](0015-chat-memory-and-prompt-caching.md) | Chat memory and prompt caching | Accepted |
 | [0016](0016-per-chat-authorization.md) | Per-chat authorization in two layers | Accepted |
 | [0017](0017-live-snapshots-for-the-chat-agent.md) | Live snapshots for the chat agent | Accepted |
+| [0018](0018-digests-first-guide-updates-last.md) | Digests first, guide updates last | Accepted |
+| [0019](0019-http-basic-auth-for-the-api.md) | HTTP basic authentication for the api | Accepted |

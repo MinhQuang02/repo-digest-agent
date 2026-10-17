@@ -208,8 +208,8 @@ async def list_subscriptions(services: Services) -> list[SubscriptionOut]:
 )
 async def get_subscription(subscription_id: int, services: Services) -> SubscriptionOut:
     """State, next digest time, the last commit reported (`last_checkpoint`) and the
-    latest job run (`last_run`: an import, sync, digest or rebaseline, with its error
-    if it failed). Poll this after creating a subscription or running a digest."""
+    latest job run (`last_run`: an import, sync, digest, rebaseline or guide update, with
+    its error if it failed). Poll this after creating a subscription or running a digest."""
     async with services.sessions() as session:
         return await _out(session, await _get(session, subscription_id))
 

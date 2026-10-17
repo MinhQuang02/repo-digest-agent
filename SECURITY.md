@@ -18,10 +18,15 @@ within 5 business days.
 
 Read this before deploying:
 
-- **The HTTP API has no authentication.** It is meant for a small internal user
-  group, and network exposure must be restricted by the operator (bind address,
-  network rules). Anyone who can reach the API can create, change and delete
-  subscriptions.
+- **The HTTP API uses HTTP basic authentication** (`API_USERNAME`,
+  `API_PASSWORD` in the configuration) on every endpoint but `/healthz`; it does
+  not start without a password. Basic auth sends the password in clear text, so
+  put TLS in front of the API (a reverse proxy) or reach it through an SSH tunnel
+  whenever the network is not trusted. Anyone with the login can create, change and
+  delete subscriptions.
+- **Telegram groups** reach the system through the chat service: a group sees and
+  manages only its own subscriptions, enforced below the model by row-level
+  security, and only the group's admins can change anything.
 - **Credentials** (GitHub, Telegram, LLM keys) are stored in the `configuration`
   table of Postgres, loaded at startup, and held only by the services that need
   them. Postgres must never be exposed outside the host, and database backups
@@ -30,6 +35,8 @@ Read this before deploying:
   sandbox container without network access or credentials, over read-only
   snapshots. No repository code is executed.
 - **LLM output** never triggers actions directly: digests are schema-validated,
-  rendered by code, and may only link to the watched repository on GitHub.
+  rendered by code, and may only link to the watched repository on GitHub; chat
+  answers may only link to the group's repositories, and the chat agent has no
+  write tool.
 - **Prompt injection** from repository content is a known, accepted, low-priority
   risk; its impact is limited by the points above.

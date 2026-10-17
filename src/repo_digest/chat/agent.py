@@ -39,6 +39,7 @@ log = structlog.get_logger(__name__)
 RUNS = 3
 MIN_RETRY_SECONDS = 30.0  # left before the deadline for another run to be worth it
 _FENCED = re.compile(r"```.*?(```|\Z)", re.DOTALL)
+_CODE_SPAN = re.compile(r"`[^`\n]+`")
 _HTML = re.compile(
     r"</?(b|i|u|s|a|code|pre|br|p|div|span|table|tr|td|th|ul|ol|li|h[1-6]|blockquote)\b[^>]*>",
     re.IGNORECASE,
@@ -177,7 +178,7 @@ def answer_problems(
     if not body:
         return ["the answer is empty: write the answer to the question"]
     problems = []
-    prose = _FENCED.sub("[code]", body)
+    prose = _CODE_SPAN.sub("[code]", _FENCED.sub("[code]", body))
     if _HTML.search(prose):
         problems.append("do not write HTML tags; use the markdown subset (**bold**, `code`, …)")
     if looks_cut(prose):

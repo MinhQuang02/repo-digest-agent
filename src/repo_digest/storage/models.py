@@ -53,6 +53,7 @@ class JobKind(StrEnum):
     SYNC = "sync"
     DIGEST = "digest"
     REBASELINE = "rebaseline"
+    GUIDE_UPDATE = "guide_update"  # after an acknowledged digest (ADR 0018)
 
 
 class JobState(StrEnum):

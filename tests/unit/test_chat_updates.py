@@ -4,7 +4,7 @@ import pytest
 
 from repo_digest.chat.updates import Addressed, Bot, Membership, Migration, parse
 
-BOT = Bot(777, "repo_digest_bot")
+BOT = Bot(777, "digest_test_bot")
 GROUP = {"id": -100, "type": "group", "title": "Team"}
 ALICE = {"id": 1, "is_bot": False, "first_name": "Alice", "last_name": "Ng", "username": "alice"}
 
@@ -21,7 +21,7 @@ def mention(offset: int, length: int, kind: str = "mention") -> dict[str, Any]:
 
 
 def test_a_mention_addresses_the_bot_and_is_removed_from_the_text() -> None:
-    event = parse(message("@Repo_Digest_Bot PR #12 làm gì?", entities=[mention(0, 16)]), BOT)
+    event = parse(message("@Digest_Test_Bot PR #12 làm gì?", entities=[mention(0, 16)]), BOT)
 
     assert isinstance(event, Addressed)
     assert event.text == "PR #12 làm gì?"
@@ -31,7 +31,7 @@ def test_a_mention_addresses_the_bot_and_is_removed_from_the_text() -> None:
 
 
 def test_offsets_count_utf16_code_units() -> None:
-    text = "😀 Câu hỏi @repo_digest_bot về sampler?"
+    text = "😀 Câu hỏi @digest_test_bot về sampler?"
     offset = len("😀 Câu hỏi ".encode("utf-16-le")) // 2  # the emoji is two units
 
     event = parse(message(text, entities=[mention(offset, 16)]), BOT)
@@ -52,11 +52,11 @@ def test_a_text_mention_of_the_bot_addresses_it() -> None:
 @pytest.mark.parametrize(
     ("text", "length", "command", "args"),
     [
-        ("/help@repo_digest_bot", 21, "help", ""),
-        ("/status@REPO_DIGEST_BOT flask", 23, "status", "flask"),
+        ("/help@digest_test_bot", 21, "help", ""),
+        ("/status@DIGEST_TEST_BOT flask", 23, "status", "flask"),
         ("/repos", 6, "repos", ""),
         ("/schedule uv '0 9 * * *' UTC", 9, "schedule", "uv '0 9 * * *' UTC"),
-        ("/custom@repo_digest_bot", 23, "custom", ""),
+        ("/custom@digest_test_bot", 23, "custom", ""),
     ],
 )
 def test_commands(text: str, length: int, command: str, args: str) -> None:
@@ -89,7 +89,7 @@ def test_a_reply_to_another_member_is_not_addressed_and_its_quote_is_ignored() -
 
     assert parse(message("đồng ý", reply_to_message=quoted), BOT) is None
     event = parse(
-        message("@repo_digest_bot ý bạn ấy?", reply_to_message=quoted, entities=[mention(0, 16)]),
+        message("@digest_test_bot ý bạn ấy?", reply_to_message=quoted, entities=[mention(0, 16)]),
         BOT,
     )
     assert isinstance(event, Addressed)
@@ -101,18 +101,18 @@ def test_a_reply_to_another_member_is_not_addressed_and_its_quote_is_ignored() -
     [
         message("hello everyone"),  # no mention
         message(
-            "@repo_digest_bot hi", entities=[mention(0, 16)], chat={"id": 1, "type": "private"}
+            "@digest_test_bot hi", entities=[mention(0, 16)], chat={"id": 1, "type": "private"}
         ),
         message(
-            "@repo_digest_bot hi", entities=[mention(0, 16)], **{"from": {"id": 9, "is_bot": True}}
+            "@digest_test_bot hi", entities=[mention(0, 16)], **{"from": {"id": 9, "is_bot": True}}
         ),
         message(
-            "@repo_digest_bot hi",
+            "@digest_test_bot hi",
             entities=[mention(0, 16)],
             sender_chat={"id": -500, "type": "channel"},
         ),
-        message("@repo_digest_bot hi", entities=[mention(0, 16)], is_automatic_forward=True),
-        {"update_id": 2, "edited_message": message("@repo_digest_bot hi")["message"]},
+        message("@digest_test_bot hi", entities=[mention(0, 16)], is_automatic_forward=True),
+        {"update_id": 2, "edited_message": message("@digest_test_bot hi")["message"]},
         {"update_id": 3, "channel_post": {"chat": {"id": -1, "type": "channel"}}},
     ],
     ids=["no-mention", "private", "bot", "channel", "forward", "edited", "channel-post"],
@@ -123,7 +123,7 @@ def test_dropped_updates(update: dict[str, Any]) -> None:
 
 def test_an_anonymous_admin_counts_as_a_member() -> None:
     update = message(
-        "@repo_digest_bot hi",
+        "@digest_test_bot hi",
         entities=[mention(0, 16)],
         sender_chat=GROUP,
         **{"from": {"id": 1087968824, "is_bot": True, "first_name": "Group"}},
@@ -137,7 +137,7 @@ def test_an_anonymous_admin_counts_as_a_member() -> None:
 
 
 def test_captions_are_read_and_topics_kept() -> None:
-    update = message("", caption="@repo_digest_bot ảnh này?", caption_entities=[mention(0, 16)])
+    update = message("", caption="@digest_test_bot ảnh này?", caption_entities=[mention(0, 16)])
     update["message"].update(message_thread_id=42, is_topic_message=True)
     del update["message"]["text"]
 
@@ -148,7 +148,7 @@ def test_captions_are_read_and_topics_kept() -> None:
 
 
 def test_a_reply_thread_outside_forum_topics_is_not_a_topic() -> None:
-    update = message("@repo_digest_bot hi", entities=[mention(0, 16)], message_thread_id=7)
+    update = message("@digest_test_bot hi", entities=[mention(0, 16)], message_thread_id=7)
 
     event = parse(update, BOT)
 

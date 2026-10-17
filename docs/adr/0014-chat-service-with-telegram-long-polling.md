@@ -29,7 +29,7 @@ Telegram could call.
 - **Only addressed messages are handled**: an @mention of the bot, a text mention,
   a command for it, or a reply to one of its messages, in a group or supergroup.
   Everything else (other messages, private chats, channel posts, edits) is dropped
-  on arrival and never stored. Privacy mode is on for `@repo_digest_bot`; Telegram
+  on arrival and never stored. Privacy mode is on for the bot by default; Telegram
   delivers commands and replies to the bot in that mode, but the live check
   (2026-10-16) showed that plain @mentions do not reach a bot that is a plain
   member, so the operator disables it (BotFather `/setprivacy`, then re-adds the
@@ -43,7 +43,8 @@ Telegram could call.
   `CHAT_STALE_QUESTION_MINUTES` after an outage get an apology, old commands are
   not run. No daily limit.
 - **Management through the API**: commands are parsed by code; writes call the
-  internal HTTP API (`http://api:8000`) after the chat service's own authorization,
+  internal HTTP API (`http://api:8000`, with its basic-auth login since ADR 0019)
+  after the chat service's own authorization,
   so every existing check applies and nothing is duplicated. The agent has no write
   tool.
 - **GLM only**, through the harness of ADR 0010 and the Anthropic format of

@@ -28,6 +28,7 @@ from repo_digest.chat.scope import ChatScope, OutOfScopeError, RepoScope, build_
 from repo_digest.chat.updates import Addressed
 from repo_digest.scheduler.cron import InvalidScheduleError, Schedule
 from repo_digest.storage.models import ChatMember, ChatMemory, Digest
+from repo_digest.telegram import messages as telegram_messages
 from repo_digest.telegram.client import ADMIN_STATUSES, TelegramError, escape_html
 
 log = structlog.get_logger(__name__)
@@ -70,7 +71,11 @@ class Commands:
             return await handler(message, scope, args)
         except OutOfScopeError:
             return messages.unknown_repo(scope.names)
-        except ApiUnavailableError:
+        except ApiUnavailableError as exc:
+            log.warning("chat.api_unavailable", chat_id=message.chat_id, error=str(exc))
+            await self.runtime.notes.note(
+                "api", telegram_messages.admin_note(f"chat: lệnh quản lý lỗi ({exc})")
+            )
             return "⚠️ Không gọi được API quản lý lúc này; bạn thử lại sau ít phút nhé."
 
     async def is_admin(self, message: Addressed) -> bool:

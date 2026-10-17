@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from repo_digest.chat import memory
 from repo_digest.chat.runtime import ChatRuntime
 from repo_digest.chat.service import ChatService
 from repo_digest.storage.models import (
@@ -132,7 +133,7 @@ async def test_only_messages_that_address_the_bot_are_stored(
 ) -> None:
     await follow_sglang(sessions, clock)
     telegram.message(GROUP, "chào cả nhà, họp lúc 3h nhé", at=clock())
-    telegram.message(GROUP, "@repo_digest_bot riêng tư", at=clock(), chat_type="private")
+    telegram.message(GROUP, "@digest_test_bot riêng tư", at=clock(), chat_type="private")
     telegram.mention(GROUP, "sampler mới là gì?", at=clock())
 
     await ask(chat)
@@ -433,6 +434,34 @@ async def test_memory_is_compacted_with_profiles_and_never_mixes_groups(
     assert f"<memory_summary>\n{chat_model.summary}\n</memory_summary>" in chat_model.prompts[-1]
 
 
+async def test_a_forget_during_compaction_is_not_undone(
+    chat: ChatService,
+    chat_runtime: ChatRuntime,
+    telegram: FakeTelegram,
+    clock: Clock,
+    sessions: async_sessionmaker[AsyncSession],
+    chat_model: ScriptedChatModel,
+) -> None:
+    await follow_sglang(sessions, clock)
+    chat_model.answers = ["Trả lời dài. " * 60]
+    for number in range(3):
+        telegram.mention(GROUP, f"câu {number}", at=clock())
+        await ask(chat)
+    set_chat_config(chat_runtime, chat_history_max_tokens=500, chat_history_keep_tokens=200)
+    gate = chat_model.gate = asyncio.Event()
+    compaction = asyncio.create_task(memory.compact(chat_runtime, GROUP))
+    await asyncio.sleep(0.5)  # the summary request now waits at the gate
+    assert not compaction.done()
+
+    await memory.forget_group(chat_runtime, GROUP)  # /forget while GLM writes the summary
+    gate.set()
+
+    assert await compaction is None
+    async with sessions() as session:
+        assert list(await session.scalars(select(ChatMemory))) == []
+        assert await session.scalar(select(func.count()).select_from(ChatMessage)) == 0
+
+
 async def test_html_refused_by_telegram_is_sent_as_plain_text(
     chat: ChatService,
     telegram: FakeTelegram,
@@ -541,3 +570,64 @@ async def test_old_commands_and_messages_from_the_backlog_are_not_acted_on(
     assert telegram.sent == []
     async with sessions() as session:
         assert await session.scalar(select(func.count()).select_from(ChatQuestion)) == 0
+
+
+async def test_a_refused_placeholder_does_not_lose_the_question(
+    chat: ChatService,
+    telegram: FakeTelegram,
+    clock: Clock,
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    await follow_sglang(sessions, clock)
+    telegram.forbidden = 1  # the placeholder
+    telegram.mention(GROUP, "sampler mới là gì?", at=clock())
+
+    await ask(chat)
+
+    [question] = await questions(sessions)
+    assert question.state == QuestionState.ANSWERED
+    assert question.placeholder_message_id is None
+    [answer] = telegram.sent_to(GROUP)
+    assert "Đây là câu trả lời ngắn." in answer["text"]
+
+
+async def test_an_answer_that_cannot_be_sent_ends_the_question(
+    chat: ChatService,
+    telegram: FakeTelegram,
+    clock: Clock,
+    sessions: async_sessionmaker[AsyncSession],
+    chat_model: ScriptedChatModel,
+) -> None:
+    await follow_sglang(sessions, clock)
+    gate = chat_model.gate = asyncio.Event()
+    telegram.mention(GROUP, "sampler mới là gì?", at=clock())
+    await chat.poll_once(wait=0)  # the placeholder is out
+    telegram.forbidden = 10  # then the bot loses the right to post
+    gate.set()
+    await chat.wait_idle()
+
+    [question] = await questions(sessions)
+    assert question.state == QuestionState.FAILED  # not left running
+    assert question.error is not None
+    assert question.error.startswith("delivery failed: Forbidden")
+
+
+async def test_the_progress_ticker_is_stopped_between_telegram_calls(
+    chat: ChatService,
+    telegram: FakeTelegram,
+    clock: Clock,
+    sessions: async_sessionmaker[AsyncSession],
+    chat_model: ScriptedChatModel,
+) -> None:
+    await follow_sglang(sessions, clock)
+    telegram.action_latency = 0.3  # the answer arrives while "typing" is in flight
+    chat_model.delay = 0.1
+    telegram.mention(GROUP, "sampler mới là gì?", at=clock())
+
+    await ask(chat)
+
+    # A call cut off after it was sent may reach Telegram after the answer.
+    assert telegram.unfinished == 0
+    answer = max(i for i, c in enumerate(telegram.calls) if c == "editMessageText")
+    assert "sendChatAction" not in telegram.calls[answer:]
+    assert "Đây là câu trả lời ngắn." in telegram.texts(GROUP)[-1]

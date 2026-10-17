@@ -56,6 +56,13 @@ class ConfigHolder:
         self.current = fresh
         return changed
 
+    def api_credentials(self) -> tuple[str, str] | None:
+        """The api's basic-auth login, or None while no password is configured."""
+        password = self.current.api_password
+        if password is None:
+            return None
+        return self.current.api_username, password.get_secret_value()
+
 
 class Slots:
     """At most ``limit()`` holders at once; the limit is read at every acquisition."""

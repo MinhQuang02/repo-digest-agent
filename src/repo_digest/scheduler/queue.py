@@ -6,23 +6,50 @@
   if two claims race.
 - A claimed job holds a lease (``locked_at``), renewed while it runs; jobs whose
   lease expired, e.g. after a crash, go back to the queue.
+- Order (ADR 0018): digests, imports, rebaselines, syncs, then guide updates; among
+  due digests, those with nothing new since their checkpoint go first, so a quiet
+  repository is not kept waiting behind a busy one.
 """
 
+from collections.abc import Collection
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import case, select, text, update
+from sqlalchemy import and_, case, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from repo_digest.storage.models import Job, JobKind, JobState, Subscription
+from repo_digest.storage.models import Checkpoint, Job, JobKind, JobState, Subscription
 
 # Lower runs first: a due digest should not wait behind background work.
 _PRIORITY = case(
-    {JobKind.DIGEST: 0, JobKind.IMPORT: 1, JobKind.REBASELINE: 2, JobKind.SYNC: 3},
+    {
+        JobKind.DIGEST: 0, JobKind.IMPORT: 1, JobKind.REBASELINE: 2, JobKind.SYNC: 3,
+        JobKind.GUIDE_UPDATE: 4,
+    },
     value=Job.kind,
     else_=9,
+)  # fmt: skip
+# A digest whose subscription's last synced HEAD is its latest checkpoint has nothing
+# to analyse: it takes seconds, so it goes before the digests that need the LLM. A
+# wrong guess (a push since the last sync) only changes the order.
+_HEAD = select(Subscription.head_sha).where(Subscription.id == Job.subscription_id)
+_CHECKPOINT = (
+    select(Checkpoint.sha)
+    .where(Checkpoint.subscription_id == Job.subscription_id)
+    .order_by(Checkpoint.seq.desc())
+    .limit(1)
+)
+_QUIET_FIRST = case(
+    (
+        and_(
+            Job.kind == JobKind.DIGEST,
+            _HEAD.scalar_subquery() == _CHECKPOINT.scalar_subquery(),
+        ),
+        0,
+    ),
+    else_=1,
 )
 RETRY_DELAYS = (timedelta(minutes=1), timedelta(minutes=5), timedelta(minutes=15))
 # Digests are retried the same day, until an hour before the next cron run (ADR 0007).
@@ -64,8 +91,11 @@ async def enqueue(
     return (await session.execute(stmt)).scalar_one_or_none()
 
 
-async def claim(session: AsyncSession, worker_id: str, now: datetime) -> Job | None:
-    """Claim the most urgent due job of a subscription that has nothing running.
+async def claim(
+    session: AsyncSession, worker_id: str, now: datetime, *, exclude: Collection[str] = ()
+) -> Job | None:
+    """Claim the most urgent due job of a subscription that has nothing running, of
+    any kind but those in ``exclude``.
 
     Must run inside a transaction that the caller commits.
     """
@@ -77,10 +107,12 @@ async def claim(session: AsyncSession, worker_id: str, now: datetime) -> Job | N
             Job.scheduled_at <= now,
             Job.subscription_id.not_in(running),
         )
-        .order_by(_PRIORITY, Job.scheduled_at, Job.id)
+        .order_by(_PRIORITY, _QUIET_FIRST, Job.scheduled_at, Job.id)
         .limit(1)
-        .with_for_update(skip_locked=True)
+        .with_for_update(of=Job, skip_locked=True)
     )
+    if exclude:
+        candidate = candidate.where(Job.kind.not_in(list(exclude)))
     job = (await session.execute(candidate)).scalar_one_or_none()
     if job is None:
         return None

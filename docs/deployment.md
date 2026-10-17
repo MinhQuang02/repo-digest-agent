@@ -78,13 +78,17 @@ API_PORT=8000
 |---|---|---|---|---|
 | `postgres` | `127.0.0.1:5432` | `postgres/` | owner | |
 | `migrate` | none | none | owner | runs `alembic upgrade head`, `repo-digest-manage ensure-api-role`, `ensure-chat-role` and `ensure-readonly-role`, then exits; api, worker and chat start only after it succeeded |
-| `api` | `${API_BIND}:${API_PORT}` | none | `repo_digest_api` (member of `digest_api`) | `api_configuration` view: `GITHUB_TOKEN`, `TELEGRAM_BOT_TOKEN`, `IMPORT_MODEL_DEFAULT` |
+| `api` | `${API_BIND}:${API_PORT}` | none | `repo_digest_api` (member of `digest_api`) | `api_configuration` view: `GITHUB_TOKEN`, `TELEGRAM_BOT_TOKEN`, `IMPORT_MODEL_DEFAULT`, `API_USERNAME`, `API_PASSWORD` |
 | `worker` | none | `data/` read-write, sandbox socket | owner | all of `configuration` |
-| `chat` | none | `data/` read-only, sandbox socket | `repo_digest_chat` (member of `digest_chat`): sees one chat's rows at a time (row-level security, ADR 0016), writes only chat tables | `chat_configuration` view: `CHAT_*`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ADMIN_CHAT_ID`, `GITHUB_TOKEN`, the GLM keys; re-read every minute |
+| `chat` | none | `data/` read-only, sandbox socket | `repo_digest_chat` (member of `digest_chat`): sees one chat's rows at a time (row-level security, ADR 0016), writes only chat tables | `chat_configuration` view: `CHAT_*`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ADMIN_CHAT_ID`, `GITHUB_TOKEN`, the GLM keys, `API_USERNAME`, `API_PASSWORD`; re-read every minute |
 | `sandbox` | none (`network_mode: none`) | `data/workspaces/` read-only, sandbox socket | none | none: no credentials, read-only root filesystem, all capabilities dropped |
 
 Ports published by Docker bypass host firewalls such as ufw. Restrict exposure
-with `API_BIND` or with network-level rules outside the VM.
+with `API_BIND` or with network-level rules outside the VM. The API itself needs
+HTTP basic authentication on every endpoint but `/healthz`
+([ADR 0019](adr/0019-http-basic-auth-for-the-api.md)); basic auth sends the
+password in clear text, so use TLS in front of it (a reverse proxy) or an SSH tunnel
+on untrusted networks.
 
 ## Deploying
 
@@ -93,7 +97,7 @@ with `API_BIND` or with network-level rules outside the VM.
    ```bash
    DEPLOY_HOST=<vm address>
    DEPLOY_PORT=<ssh port>
-   DEPLOY_USER=stackops
+   DEPLOY_USER=<ssh user>
    DEPLOY_KEY=./<key file>.pem
    # Optional: DEPLOY_ROOT=/srv/repo-digest, DEPLOY_COMPOSE="sudo docker compose"
    ```
@@ -108,6 +112,9 @@ with `API_BIND` or with network-level rules outside the VM.
 
    On a fresh VM, start with `DEPLOY_SERVICES="postgres migrate" make deploy`,
    set the configuration (next section), then run `make deploy` for everything.
+   The same order applies when a deploy introduces a required key, such as
+   `API_PASSWORD` for a deployment from before basic authentication: the api does
+   not start without it.
 3. Roll back by checking out the previous commit locally and running
    `make deploy` again. Migrations must stay backward compatible for one release
    so that a rollback does not need a downgrade.
@@ -136,8 +143,10 @@ The chat service re-reads its keys every minute, so `CHAT_*` values (for example
 `CHAT_ANSWER_TIMEOUT_SECONDS` or `CHAT_ENABLED=false`) apply without a restart.
 
 Required: `GITHUB_TOKEN` (fine-grained, public repositories read-only),
-`TELEGRAM_BOT_TOKEN`, `TELEGRAM_ADMIN_CHAT_ID`, and for guides `GLM_BASE_URL` and
-`GLM_API_KEY` (or `ANTHROPIC_API_KEY` for subscriptions importing with Opus). The other keys are optional; see
+`TELEGRAM_BOT_TOKEN`, `TELEGRAM_ADMIN_CHAT_ID`, `API_PASSWORD` (the api's basic-auth
+password, a long random value; `API_USERNAME` defaults to `admin`), and for guides
+`GLM_BASE_URL` and `GLM_API_KEY` (or `ANTHROPIC_API_KEY` for subscriptions
+importing with Opus). The other keys are optional; see
 `WorkerConfig` in `src/repo_digest/config.py` (collection tunables:
 `MAX_CONCURRENT_CLONES`, `MAX_CONCURRENT_FETCHES`, `MIN_FREE_DISK_MB`,
 `GITHUB_CONCURRENCY`, `NOISE_MAX_FILE_KB`, `CI_GLOBS`, `TEST_GLOBS`; chat keys:
@@ -170,6 +179,18 @@ Required: `GITHUB_TOKEN` (fine-grained, public repositories read-only),
   the group's subscriptions until the next one.
 - Questions and their statistics are in `chat_questions` (readable as
   `repo_digest_readonly`); messages are not readable by that role.
+
+## Using the API
+
+Swagger UI is at `http://<host>:8000/docs`: the browser asks for the login, and
+**Authorize** sets it for the requests. From a shell:
+
+```bash
+curl -u "admin:$API_PASSWORD" http://<host>:8000/subscriptions
+```
+
+After changing `API_PASSWORD`, restart the api; the chat service picks the new value
+up within a minute (until then its management commands answer "API unavailable").
 
 ## Running a digest on demand
 
@@ -204,7 +225,7 @@ DataGrip (or any JDBC client with an SSH tunnel):
 | Setting | Value |
 |---|---|
 | Driver | PostgreSQL |
-| SSH/SSL → Use SSH tunnel | host `<vm>`, port `<ssh port>`, user `stackops`, authentication *Key pair*, private key `<key file>.pem` |
+| SSH/SSL → Use SSH tunnel | host `<vm>`, port `<ssh port>`, user `<ssh user>`, authentication *Key pair*, private key `<key file>.pem` |
 | Host / Port | `localhost` / `5432` (as seen from the VM) |
 | Database | `repo_digest` |
 | User / Password | `repo_digest_readonly` / `READONLY_DATABASE_PASSWORD` |
@@ -213,7 +234,7 @@ DataGrip (or any JDBC client with an SSH tunnel):
 With psql, open the tunnel yourself:
 
 ```bash
-ssh -N -L 15432:127.0.0.1:5432 -p <port> -i <key> stackops@<vm>
+ssh -N -L 15432:127.0.0.1:5432 -p <port> -i <key> <ssh user>@<vm>
 psql postgresql://repo_digest_readonly@localhost:15432/repo_digest
 ```
 
@@ -225,7 +246,8 @@ cp .env.example .env         # adjust if needed
 make db-up                   # Postgres in Docker
 make migrate
 uv run repo-digest-manage set-config TELEGRAM_BOT_TOKEN   # and the other keys
-make run-api                 # http://127.0.0.1:8000/healthz
+uv run repo-digest-manage set-config API_PASSWORD         # the api's login
+make run-api                 # http://127.0.0.1:8000/docs
 make run-worker
 make check-all               # lint, types, unit and integration tests
 ```

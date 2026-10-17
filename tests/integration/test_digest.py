@@ -9,7 +9,7 @@ from sqlalchemy import select
 
 from repo_digest.agent.models import ModelDownError
 from repo_digest.digest.pipeline import DigestHeldError
-from repo_digest.jobs.handlers import Services, handle
+from repo_digest.jobs.handlers import Outcome, Services, handle
 from repo_digest.scheduler import queue
 from repo_digest.storage.models import (
     Checkpoint,
@@ -19,6 +19,7 @@ from repo_digest.storage.models import (
     GuideVersion,
     Job,
     JobKind,
+    JobState,
     Subscription,
     SubscriptionStatus,
     TagSnapshot,
@@ -58,6 +59,20 @@ async def imported(services: Services, mock_http: respx.MockRouter) -> Subscript
     return active
 
 
+async def update_guide(services: Services) -> Outcome:
+    """Run the queued guide update, as the worker does after the due digests."""
+    async with services.sessions() as session, session.begin():
+        job = await session.scalar(
+            select(Job).where(Job.kind == JobKind.GUIDE_UPDATE, Job.state == JobState.QUEUED)
+        )
+        assert job is not None, "no guide update was queued"
+        job.state, job.attempt = JobState.RUNNING, job.attempt + 1
+    outcome = await handle(services, job)
+    async with services.sessions() as session, session.begin():
+        await queue.complete(session, job.id, services.clock())
+    return outcome
+
+
 async def rows[T](services: Services, model: type[T]) -> list[T]:
     async with services.sessions() as session:
         return list(await session.scalars(select(model)))
@@ -77,6 +92,9 @@ async def test_digest_sends_acknowledges_and_updates_the_guide(
     github.pull_request(2, ci)
 
     outcome = await handle(services, await new_job(services, sub, JobKind.DIGEST))
+    assert outcome.details["delivery"]["guide_update"] == "queued"
+    assert "update" not in {v.kind for v in await rows(services, GuideVersion)}  # not yet
+    guide = await update_guide(services)
 
     text = sent_texts(mock_http, CHAT)[-1]
     assert text.startswith("📰 <b>sgl-project/sglang</b>")
@@ -98,9 +116,9 @@ async def test_digest_sends_acknowledges_and_updates_the_guide(
         updated = await session.get(Subscription, sub.id)
     assert updated is not None
     assert updated.guide_sha == ci
-    assert outcome.details["guide"]["changes"] == [
-        {"section": "recent_changes", "reason": "new changes"}
-    ]
+    assert guide.details["changes"] == [{"section": "recent_changes", "reason": "new changes"}]
+    again = await handle(services, await new_job(services, sub, JobKind.GUIDE_UPDATE))
+    assert again.details == {"skipped": "the guide is current"}
 
 
 async def test_a_slow_guide_update_gives_up_and_keeps_the_guide(
@@ -115,11 +133,11 @@ async def test_a_slow_guide_update_gives_up_and_keeps_the_guide(
     config = services.config.model_copy(update={"guide_update_timeout_seconds": 0.2})
     guide_model.update_delay = 5
 
-    outcome = await handle(
-        replace(services, config=config), await new_job(services, sub, JobKind.DIGEST)
-    )
+    slow = replace(services, config=config)
+    await handle(slow, await new_job(services, sub, JobKind.DIGEST))
 
-    assert "no valid update within" in outcome.details["guide"]["error"]
+    with pytest.raises(RuntimeError, match="no valid update within"):
+        await update_guide(slow)  # failed: the worker retries the job
     [digest] = await rows(services, Digest)
     assert digest.status == DigestStatus.ACKED  # the digest itself is unaffected
     assert "update" not in {v.kind for v in await rows(services, GuideVersion)}
@@ -127,7 +145,6 @@ async def test_a_slow_guide_update_gives_up_and_keeps_the_guide(
         kept = await session.get(Subscription, sub.id)
     assert kept is not None
     assert kept.guide_sha == sub.guide_sha
-    assert any("cập nhật guide thất bại" in t for t in sent_texts(mock_http, ADMIN_CHAT))
 
 
 async def test_a_failed_delivery_resumes_without_redoing_the_analysis(
@@ -219,6 +236,7 @@ async def test_a_new_cron_run_finishes_the_earlier_digest_first(
     github.pull_request(2, later)
 
     outcome = await handle(services, await new_job(services, sub, JobKind.DIGEST))
+    await update_guide(services)
 
     assert outcome.details["finished_earlier"]["sha"] == feature
     texts = sent_texts(mock_http, CHAT)
@@ -410,7 +428,7 @@ async def test_a_dead_model_is_reported_at_once_and_the_digest_still_arrives(
     assert "không có gì đáng chú ý" not in text
     assert "1 thay đổi chưa phân tích được do model phân tích không phản hồi" in text
     assert outcome.details["delivery"]["sha"] == feature
-    assert outcome.details["guide"] == {"skipped": "no analysed changes since the guide"}
+    assert outcome.details["delivery"]["guide_update"] == "nothing new for the guide"
 
 
 async def test_a_model_that_recovers_gives_the_full_digest_quietly(
@@ -511,12 +529,13 @@ async def test_a_dropped_connection_is_retried_at_once_in_compose_and_guide_upda
     guide_model.compose_failures = 1
     guide_model.update_failures = 1
 
-    outcome = await handle(services, await new_job(services, sub, JobKind.DIGEST, attempt=1))
+    await handle(services, await new_job(services, sub, JobKind.DIGEST, attempt=1))
+    guide = await update_guide(services)
 
     assert "✨ <b>Tính năng mới</b>" in sent_texts(mock_http, CHAT)[-1]  # same attempt
     assert guide_model.requests["compose"] == 2
-    assert guide_model.requests["guide-update"] == 2
-    assert outcome.details["guide"]["changes"][0]["section"] == "recent_changes"
+    assert guide_model.requests["guide-update"] == 2  # within the same job
+    assert guide.details["changes"][0]["section"] == "recent_changes"
 
 
 async def test_digest_retries_stop_an_hour_before_the_next_run(
@@ -562,6 +581,8 @@ async def test_two_days_with_a_force_push_that_drops_a_reported_commit(
     github.event(reported, fixed, clock() - timedelta(hours=1), kind="force_push")
     clock.advance(timedelta(hours=4))
     outcome = await handle(services, await new_job(services, sub, JobKind.DIGEST))
+    assert outcome.details["delivery"]["guide_update"] == "already queued"  # day 1's
+    guide = await update_guide(services)  # one update for both days
 
     text = sent_texts(mock_http, CHAT)[-1]
     assert "⚠️ <b>Lịch sử nhánh main bị viết lại</b>" in text
@@ -570,6 +591,6 @@ async def test_two_days_with_a_force_push_that_drops_a_reported_commit(
     digest = next(d for d in await rows(services, Digest) if d.pending_sha == fixed)
     assert digest.report["verdict"] == "ok"  # GitHub agrees: 1 ahead, 1 behind
     assert digest.report["checks"]["commit_count"]["status"] == "diverged"
-    assert outcome.details["guide"]["changes"][0]["section"] == "recent_changes"
+    assert guide.details["changes"][0]["section"] == "recent_changes"
     checkpoints = sorted((c.seq, c.sha) for c in await rows(services, Checkpoint))
     assert [sha for _, sha in checkpoints] == [base, reported, fixed]

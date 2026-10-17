@@ -4,9 +4,10 @@
 ``.env`` file): only what a process needs before it can reach Postgres.
 Application secrets and tunables are rows of the ``configuration`` table, loaded
 once at startup into ``ApiConfig`` (api) or ``WorkerConfig`` (worker). The api
-reads them through the ``api_configuration`` view, which exposes only its keys.
-The chat service reads ``ChatConfig`` through the ``chat_configuration`` view
-(its ``CHAT_*`` keys and ``CHAT_CONFIG_KEYS``) and re-reads it every minute.
+reads them through the ``api_configuration`` view, which exposes only its keys,
+among them the HTTP basic-auth credentials it checks (ADR 0019). The chat service
+reads ``ChatConfig`` through the ``chat_configuration`` view (its ``CHAT_*`` keys
+and ``CHAT_CONFIG_KEYS``) and re-reads it every minute.
 """
 
 from collections.abc import Mapping
@@ -24,15 +25,18 @@ from repo_digest.tracking.noise import DEFAULT_CI_GLOBS, DEFAULT_TEST_GLOBS
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 LogFormat = Literal["json", "console"]
 
-# Keys the api may read: its two tokens and one non-secret default.
-API_CONFIG_KEYS = ("GITHUB_TOKEN", "TELEGRAM_BOT_TOKEN", "IMPORT_MODEL_DEFAULT")
+# The HTTP API's basic-auth credentials (ADR 0019): the api checks them, the chat
+# service sends them.
+API_AUTH_KEYS = ("API_USERNAME", "API_PASSWORD")
+# Keys the api may read: its two tokens, one non-secret default and its credentials.
+API_CONFIG_KEYS = ("GITHUB_TOKEN", "TELEGRAM_BOT_TOKEN", "IMPORT_MODEL_DEFAULT", *API_AUTH_KEYS)
 # Keys the chat service may read besides its own CHAT_* keys (ADR 0016): no
 # Anthropic key, since the chat agent uses GLM only.
 CHAT_CONFIG_KEYS = (
     "TELEGRAM_BOT_TOKEN", "TELEGRAM_ADMIN_CHAT_ID", "GITHUB_TOKEN", "GLM_BASE_URL",
     "GLM_API_KEY", "GLM_API_FORMAT", "GLM_MODEL_ID", "GLM_REASONING", "GLM_MAX_TOKENS",
     "AGENT_PLANNING_MAX_TOKENS", "LLM_IDLE_TIMEOUT_SECONDS", "MODEL_PROBE_ATTEMPTS",
-    "MODEL_PROBE_PAUSE_SECONDS",
+    "MODEL_PROBE_PAUSE_SECONDS", *API_AUTH_KEYS,
 )  # fmt: skip
 
 
@@ -78,10 +82,24 @@ class ConfigError(RuntimeError):
     """Configuration rows are missing or invalid. Messages name keys, never values."""
 
 
-class ApiConfig(BaseModel):
-    """What the api needs: the tokens of the synchronous checks, the default import model."""
+class ApiCredentials(BaseModel):
+    """HTTP basic auth of the api (ADR 0019). The api refuses to start without a
+    password; nothing else needs one."""
 
     model_config = ConfigDict(frozen=True, extra="ignore")
+
+    api_username: str = Field(default="admin", min_length=1)
+    api_password: SecretStr | None = None
+
+    def required_password(self) -> SecretStr:
+        if self.api_password is None or not self.api_password.get_secret_value():
+            raise ConfigError("API_PASSWORD is not set: the api requires basic authentication")
+        return self.api_password
+
+
+class ApiConfig(ApiCredentials):
+    """What the api needs: the tokens of the synchronous checks, the default import model
+    and its credentials."""
 
     github_token: SecretStr
     telegram_bot_token: SecretStr
@@ -151,8 +169,9 @@ class WorkerConfig(ApiConfig, LlmConfig):
     test_globs: str = ",".join(DEFAULT_TEST_GLOBS)
 
 
-class ChatConfig(LlmConfig):
-    """The chat service (phase C): Telegram questions and commands, GLM only (ADR 0014)."""
+class ChatConfig(LlmConfig, ApiCredentials):
+    """The chat service (phase C): Telegram questions and commands, GLM only (ADR 0014);
+    the api credentials for the management commands."""
 
     telegram_bot_token: SecretStr
     telegram_admin_chat_id: int

@@ -25,7 +25,7 @@ what matters is a byte-stable prefix.
 3. The memory: the rolling summary, then the verbatim recent turns (each question
    and its final answer; tool calls of earlier turns are not kept), as real
    user/assistant messages, each question stamped with an absolute time
-   (`[2026-10-16 14:03 +07] Minh (@minh): …`). Relative times would break the cache.
+   (`[2026-10-16 14:03 +07] An (@an): …`). Relative times would break the cache.
 4. The new turn: the current time and weekday in the group's time zone, the asker
    and their profile, what the question replies to (a digest is described in full),
    then the question.

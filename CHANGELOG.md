@@ -36,6 +36,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     pauses and resumes subscriptions on repository or chat problems. Guide
     building and digests are placeholders.
   - Docker image, `compose.yaml` (VM) and `compose.dev.yaml`; `scripts/vm-set-config.sh`.
+- After the first live day of phase C:
+  - HTTP basic authentication on every API endpoint but `/healthz`, documentation
+    included (`API_USERNAME`, default `admin`, and `API_PASSWORD` in the
+    configuration); the api does not start without a password, `check-config`
+    reports it, and the chat service sends the login with its commands (ADR 0019).
+  - The guide update is its own `guide_update` job, queued when a digest is
+    acknowledged and run after the due digests; digests with nothing new since
+    their checkpoint go first; guide updates never take the last free job slot
+    (ADR 0018). Quiet digests due at a busy cron time no longer wait for the large
+    ones.
+  - Chat fixes: a placeholder Telegram refuses no longer leaves the question
+    unanswered; an answer that cannot be sent ends the question instead of leaving
+    it running; the progress ticker stops between Telegram calls, so a late edit
+    can no longer replace the answer; a `/forget` during memory compaction is not
+    undone; HTML inside inline code no longer gets an answer rejected; a GitHub
+    redirect out of the group's repository (a transferred issue) is refused.
+  - The guide update is told about commits removed by force-pushes in every
+    digest it covers, not only the last one.
 - Phase C (chat agent, built during the P4 run; ADR 0014–0017):
   - `chat` Compose service (`python -m repo_digest.chat`): Telegram long polling
     with a stored offset, only messages that address the bot (mention, text

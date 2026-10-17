@@ -11,7 +11,7 @@ if [[ -f "$repo_root/.deploy.env" ]]; then
 fi
 
 : "${DEPLOY_HOST:?set DEPLOY_HOST (for example in .deploy.env)}"
-DEPLOY_USER="${DEPLOY_USER:-stackops}"
+: "${DEPLOY_USER:?set DEPLOY_USER (for example in .deploy.env)}"
 DEPLOY_PORT="${DEPLOY_PORT:-22}"
 DEPLOY_KEY="${DEPLOY_KEY:-}"
 DEPLOY_ROOT="${DEPLOY_ROOT:-/srv/repo-digest}"

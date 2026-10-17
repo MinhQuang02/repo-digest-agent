@@ -1,6 +1,6 @@
 # ADR 0009: The guide tracks its own SHA
 
-- Status: Accepted
+- Status: Accepted (the update runs as its own job since [ADR 0018](0018-digests-first-guide-updates-last.md))
 - Date: 2026-10-15
 
 ## Context

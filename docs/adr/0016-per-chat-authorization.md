@@ -9,8 +9,8 @@ A Telegram group owns several subscriptions. A member of a group may see and man
 only that group's subscriptions, for questions and for commands (R18). The rule must
 hold even if the model is fully controlled by an attacker through prompt injection
 (R19): from a member's message, a pull-request body, an issue or a file. The HTTP
-API stays unauthenticated by design (operators, curl, network protected by the
-operator); authorization applies to everything reached from Telegram.
+API is for operators (basic authentication since ADR 0019); the authorization below
+applies to everything reached from Telegram.
 
 ## Decision
 

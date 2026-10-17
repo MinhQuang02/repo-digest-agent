@@ -3,7 +3,7 @@
     repo-digest-manage set-config KEY     value from stdin, or a hidden prompt
     repo-digest-manage unset-config KEY
     repo-digest-manage list-config        keys and update times only
-    repo-digest-manage check-config       validate the worker and chat configuration
+    repo-digest-manage check-config       validate the worker, api and chat configuration
     repo-digest-manage ensure-api-role    login role for the api service
     repo-digest-manage ensure-chat-role   login role for the chat service
     repo-digest-manage ensure-readonly-role  login role for browsing the data
@@ -223,8 +223,7 @@ def summarize(report: dict[str, Any]) -> dict[str, Any]:
             "group_coverage": checks.get("group_coverage"),
             "warnings": checks.get("warnings"),
         },
-        "delivery": details.get("delivery"),
-        "guide": details.get("guide"),
+        "delivery": details.get("delivery"),  # with whether a guide update was queued
         "texts": report.get("messages"),
     }
 
@@ -245,8 +244,9 @@ async def _run(args: argparse.Namespace) -> str:
                 return "\n".join(f"{key}\t{updated}" for key, updated in rows) or "(empty)"
             case "check-config":
                 async with session_factory(engine)() as session:
-                    await load_worker_config(session)
+                    worker = await load_worker_config(session)
                     await load_chat_config(session, view="configuration")
+                worker.required_password()  # the api's (ADR 0019)
                 return "configuration OK"
             case "ensure-api-role":
                 password = os.environ.get("API_DATABASE_PASSWORD", "")

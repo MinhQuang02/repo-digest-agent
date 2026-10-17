@@ -34,9 +34,16 @@ COMMENT_LIMIT = 1500
 async def github_get(
     deps: ChatDeps, path: str, params: dict[str, Any] | None = None, *, resource: str = "core"
 ) -> Any:
-    """One request of the question's GitHub budget."""
+    """One request of the question's GitHub budget. A repository path must stay in that
+    repository: a redirect elsewhere (a transferred issue) is refused."""
     spend_github(deps, resource)
-    return await deps.runtime.github.get_json(path, params=params)
+    lowered = path.lower()
+    within: tuple[str, ...] = ()
+    for repo in deps.scope.repos:
+        prefix = base(repo).lower()
+        if lowered == prefix or lowered.startswith(prefix + "/"):
+            within = (base(repo), f"/repositories/{repo.repo_id}")  # renamed: by id
+    return await deps.runtime.github.get_json(path, params=params, within=within)
 
 
 def spend_github(deps: ChatDeps, resource: str = "core") -> None:

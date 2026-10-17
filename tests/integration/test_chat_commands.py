@@ -3,6 +3,7 @@
 from typing import Any
 
 import respx
+from pydantic import SecretStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -17,7 +18,13 @@ from repo_digest.storage.models import (
     Subscription,
     SubscriptionStatus,
 )
-from tests.integration.conftest import Clock, FakeGitHub, add_subscription
+from tests.integration.conftest import (
+    ADMIN_CHAT,
+    Clock,
+    FakeGitHub,
+    add_subscription,
+    set_chat_config,
+)
 from tests.integration.faketelegram import ALICE_ID, BOB_ID, FakeTelegram
 
 GROUP = -1001
@@ -50,7 +57,7 @@ async def test_members_read_and_only_admins_write(
     sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     help_text = await command(chat, telegram, clock, "help")
-    assert "@repo_digest_bot" in help_text
+    assert "@digest_test_bot" in help_text
     assert "/subscribe" in help_text
 
     refused = await command(chat, telegram, clock, "subscribe", "sgl-project/sglang")
@@ -182,3 +189,22 @@ async def test_the_admin_check_is_cached(
 
     calls = [c for c in mock_http.calls if c.request.url.path.endswith("/getChatMember")]
     assert len(calls) == 1
+
+
+async def test_refused_api_credentials_are_reported_not_shown(
+    chat: ChatService,
+    telegram: FakeTelegram,
+    clock: Clock,
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    await add_subscription(sessions, chat_id=GROUP)
+    telegram.statuses[(GROUP, ALICE_ID)] = "administrator"
+    set_chat_config(chat.runtime, api_password=SecretStr("stale-password"))
+
+    reply = await command(chat, telegram, clock, "run", "sglang")
+
+    assert reply == "⚠️ Không gọi được API quản lý lúc này; bạn thử lại sau ít phút nhé."
+    assert any("API refused the credentials" in t for t in telegram.texts(ADMIN_CHAT))
+    assert not any("stale-password" in t for t in telegram.texts())
+    async with sessions() as session:
+        assert list(await session.scalars(select(Job))) == []

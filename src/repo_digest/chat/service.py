@@ -70,6 +70,7 @@ log = structlog.get_logger(__name__)
 POLL_TIMEOUT = 50
 PROGRESS_EDIT_SECONDS = 8.0
 TYPING_SECONDS = 4.5
+PROGRESS_STOP_SECONDS = 15.0
 CONFIG_RELOAD_SECONDS = 60.0
 RETENTION_SECONDS = 24 * 3600.0
 OPEN = (QuestionState.QUEUED, QuestionState.RUNNING)
@@ -284,16 +285,22 @@ class ChatService:
             )  # fmt: skip
             return
         if not self._stale(message.date) and not self._late(message.date):
-            placeholder = await self._send(
-                message.chat_id,
-                messages.placeholder(message.sender),
-                thread_id=message.thread_id,
-                reply_to=message.message_id,
-            )
-            async with scoped(self.runtime.sessions, message.chat_id) as session:
-                row = await session.get(ChatQuestion, question_id)
-                if row is not None:
-                    row.placeholder_message_id = placeholder
+            try:
+                placeholder = await self._send(
+                    message.chat_id,
+                    messages.placeholder(message.sender),
+                    thread_id=message.thread_id,
+                    reply_to=message.message_id,
+                )
+            except TelegramError as exc:  # the question is still answered
+                log.warning(
+                    "chat.placeholder_failed", chat_id=message.chat_id, error=exc.description
+                )
+            else:
+                async with scoped(self.runtime.sessions, message.chat_id) as session:
+                    row = await session.get(ChatQuestion, question_id)
+                    if row is not None:
+                        row.placeholder_message_id = placeholder
         self._enqueue(message.chat_id, question_id)
 
     async def _ensure_chat(self, message: Addressed) -> None:
@@ -458,7 +465,7 @@ class ChatService:
                 await self._failed(question, asker, "failure", exc)
                 return
             finally:
-                ticker.cancel()
+                await progress.stop(ticker)
         if result is None:
             await self._finish(
                 chat_id, question_id, QuestionState.FAILED, messages.no_subscription(),
@@ -466,7 +473,17 @@ class ChatService:
                 reply_to=question.message_id,
             )  # fmt: skip
             return
-        await self._deliver(question, asker, result, started)
+        try:
+            await self._deliver(question, asker, result, started)
+        except TelegramError as exc:
+            log.warning("chat.delivery_failed", chat_id=chat_id, error=exc.description)
+            async with scoped(self.runtime.sessions, chat_id) as session:
+                row = await session.get(ChatQuestion, question_id)
+                if row is not None and not row.answer_message_ids:
+                    row.state, row.finished_at = QuestionState.FAILED, self.runtime.clock()
+                    row.error = f"delivery failed: {exc.description[:300]}"
+                elif row is not None:  # part of the answer is out: never sent twice
+                    row.state, row.finished_at = QuestionState.ANSWERED, self.runtime.clock()
 
     async def _build(self, question: ChatQuestion, asker: Sender) -> agent.Question | None:
         """The run's prompt and history; None if the group no longer follows anything."""
@@ -808,7 +825,11 @@ def _chat_of(event: object) -> int | None:
 
 
 class _Progress:
-    """The placeholder shows the current activity; a "typing" action keeps going."""
+    """The placeholder shows the current activity; a "typing" action keeps going.
+
+    It is stopped between two Telegram calls, never during one: an edit cut off after
+    it was sent could reach Telegram after the answer and replace it.
+    """
 
     def __init__(self, service: ChatService, question: ChatQuestion, asker: Sender) -> None:
         self.service = service
@@ -816,16 +837,22 @@ class _Progress:
         self.asker = asker
         self.current: str | None = None
         self.shown: str | None = None
+        self.done = asyncio.Event()
 
     def update(self, activity: str) -> None:
         self.current = activity
+
+    async def stop(self, task: asyncio.Task[None]) -> None:
+        self.done.set()
+        await asyncio.wait({task}, timeout=PROGRESS_STOP_SECONDS)
+        task.cancel()  # a call that hangs past the limit
 
     async def run(self) -> None:
         telegram = self.service.runtime.telegram
         question = self.question
         loop = asyncio.get_running_loop()
         last_edit = loop.time()
-        while True:
+        while not self.done.is_set():
             with contextlib.suppress(TelegramError):
                 await telegram.send_chat_action(question.chat_id, thread_id=question.thread_id)
             now = loop.time()
@@ -843,4 +870,5 @@ class _Progress:
                         placeholder,
                         messages.placeholder(self.asker, self.current),
                     )
-            await asyncio.sleep(TYPING_SECONDS)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self.done.wait(), TYPING_SECONDS)

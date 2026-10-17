@@ -1,11 +1,13 @@
 import asyncio
+from dataclasses import replace
 from datetime import timedelta
 
 import pytest
 import respx
 from sqlalchemy import select
 
-from repo_digest.jobs.handlers import Services
+from repo_digest.jobs import handlers
+from repo_digest.jobs.handlers import Outcome, Services
 from repo_digest.scheduler import queue
 from repo_digest.storage.models import (
     Job,
@@ -74,6 +76,7 @@ async def test_import_then_digest_on_cron(
         (JobKind.SYNC, RunResult.OK),
         (JobKind.DIGEST, RunResult.OK),
         (JobKind.SYNC, RunResult.OK),
+        (JobKind.GUIDE_UPDATE, RunResult.OK),  # after the sync: background work comes last
     ]
     assert all(job.state == JobState.DONE for job in jobs)
     digest = next(job for job in jobs if job.kind == JobKind.DIGEST)
@@ -217,3 +220,38 @@ async def test_a_failed_lease_renewal_keeps_renewing(
     renewal.cancel()
 
     assert calls >= 3  # the first failure did not stop the renewals
+
+
+async def test_guide_updates_leave_a_slot_for_digests_and_syncs(
+    services: Services, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = asyncio.Event()
+
+    async def held(_services: Services, job: Job) -> Outcome:
+        await release.wait()
+        return Outcome(RunResult.OK, {"kind": job.kind})
+
+    monkeypatch.setattr(handlers, "run_guide_update", held)
+    monkeypatch.setattr(handlers, "run_sync", held)
+    subs = [await add_subscription(services.sessions, chat_id=-1000 - i) for i in range(3)]
+    async with services.sessions() as session, session.begin():
+        for sub in subs[:2]:
+            await queue.enqueue(session, sub.id, JobKind.GUIDE_UPDATE, scheduled_at=clock())
+    config = services.config.model_copy(update={"max_concurrent_jobs": 2})
+    worker = Worker(replace(services, config=config), "test-worker")
+
+    await worker.dispatch()
+    assert list(worker.kinds.values()) == [JobKind.GUIDE_UPDATE]  # the other one waits
+
+    async with services.sessions() as session, session.begin():
+        await queue.enqueue(session, subs[2].id, JobKind.SYNC, scheduled_at=clock())
+    await worker.dispatch()
+    assert sorted(worker.kinds.values()) == [JobKind.GUIDE_UPDATE, JobKind.SYNC]
+
+    release.set()
+    await asyncio.gather(*worker.tasks)
+    release.clear()
+    await worker.dispatch()
+    assert list(worker.kinds.values()) == [JobKind.GUIDE_UPDATE]  # now the second one
+    release.set()
+    await asyncio.gather(*worker.tasks)

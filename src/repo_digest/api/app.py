@@ -1,9 +1,12 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
+from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
+from fastapi.responses import HTMLResponse, JSONResponse
 
 from repo_digest import __version__
+from repo_digest.api.auth import require_credentials
 from repo_digest.api.routes import health, subscriptions
 from repo_digest.api.services import ApiServices
 from repo_digest.config import get_settings, load_api_config
@@ -34,10 +37,13 @@ Click an endpoint, then **Try it out**: the request bodies have ready-made examp
 
 ### Good to know
 
+- Every endpoint except `/healthz` needs **HTTP basic authentication** (the
+  `API_USERNAME` and `API_PASSWORD` of the configuration): your browser asks for them
+  when it opens this page, and **Authorize** sets them for the requests. Basic auth
+  sends the password in clear text: use HTTPS or an SSH tunnel on untrusted networks.
 - Creating, moving and running **post real messages** to Telegram; `run` and
   `rebaseline` call the LLM.
 - Times are UTC (ISO 8601). Errors are `{"detail": "…"}` saying what was wrong.
-- No authentication: keep the API on a trusted network.
 """
 
 TAGS = [
@@ -51,7 +57,9 @@ SWAGGER_UI = {
     "displayRequestDuration": True,
     "defaultModelsExpandDepth": 0,  # schemas are shown with each endpoint
     "docExpansion": "list",
+    "persistAuthorization": True,
 }
+PROTECTED = [Depends(require_credentials)]
 
 
 def create_app(services: ApiServices | None = None) -> FastAPI:
@@ -67,6 +75,7 @@ def create_app(services: ApiServices | None = None) -> FastAPI:
         sessions = session_factory(engine)
         async with sessions() as session:
             config = await load_api_config(session)
+        config.required_password()  # no credentials, no api (ADR 0019)
         built = ApiServices(
             sessions=sessions,
             github=GitHubClient(
@@ -89,9 +98,29 @@ def create_app(services: ApiServices | None = None) -> FastAPI:
         version=__version__,
         description=DESCRIPTION,
         openapi_tags=TAGS,
-        swagger_ui_parameters=SWAGGER_UI,
         lifespan=lifespan,
+        # The documentation is served below, behind the same authentication.
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
     )
     app.include_router(health.router)
-    app.include_router(subscriptions.router)
+    app.include_router(subscriptions.router, dependencies=PROTECTED)
+
+    @app.get("/openapi.json", include_in_schema=False, dependencies=PROTECTED)
+    async def openapi() -> JSONResponse:
+        return JSONResponse(app.openapi())
+
+    @app.get("/docs", include_in_schema=False, dependencies=PROTECTED)
+    async def swagger_ui() -> HTMLResponse:
+        return get_swagger_ui_html(
+            openapi_url="/openapi.json",
+            title=f"{app.title} - Swagger UI",
+            swagger_ui_parameters=SWAGGER_UI,
+        )
+
+    @app.get("/redoc", include_in_schema=False, dependencies=PROTECTED)
+    async def redoc() -> HTMLResponse:
+        return get_redoc_html(openapi_url="/openapi.json", title=f"{app.title} - ReDoc")
+
     return app

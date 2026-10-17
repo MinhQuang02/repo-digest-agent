@@ -327,6 +327,29 @@ async def test_live_github_tools_respect_the_budget_and_the_quota_reserve(
     assert all("kept for the hourly sync" in r for r in chat_model.results)
 
 
+async def test_a_transferred_issue_does_not_lead_out_of_the_group(
+    services: Services,
+    github: FakeGitHub,
+    telegram: FakeTelegram,
+    chat: ChatService,
+    chat_model: ScriptedChatModel,
+    clock: Clock,
+    mock_http: respx.MockRouter,
+) -> None:
+    await followed(services, github)
+    moved = "https://api.github.com/repos/secret-org/secret/issues/3"
+    github.transferred[8] = moved
+    target = mock_http.get(moved).respond(json={"number": 3, "title": SECRET, "body": SECRET})
+    chat_model.calls = [("github_issue", {"number": 8})]
+
+    await run_question(chat, telegram, clock)
+
+    [result] = chat_model.results
+    assert "moved to /repos/secret-org/secret/issues/3, outside the repository" in result
+    assert SECRET not in result
+    assert target.called  # followed, then refused: nothing of it reaches the model
+
+
 async def test_a_question_waits_for_nothing_when_no_snapshot_exists(
     sessions: Any,
     telegram: FakeTelegram,

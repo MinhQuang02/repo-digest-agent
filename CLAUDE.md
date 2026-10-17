@@ -7,11 +7,10 @@ admins manage the group's subscriptions with commands (the chat agent). Python
 3.12, FastAPI, SQLAlchemy (async) on Postgres, Pydantic AI with GLM 5.3, Docker
 Compose on one VM.
 
-Status (2026-10-16): phases P0–P3 done; P4 (daily digests) is in its 7-day live
-evaluation until about 2026-10-23; P5 (operations, evaluation) not started. The
-phase history is in `CHANGELOG.md` under [Unreleased]. Phase C (the chat agent) is
-built per `docs/chat-agent-plan.md` and evaluated together with P4; its progress
-tracker (§16) says where work stands.
+Status (2026-10-17): phases P0–P3 done; P4 (daily digests) is in its 7-day live
+evaluation until about 2026-10-23; P5 (operations, evaluation) not started. Phase C
+(the chat agent) is built and deployed, evaluated together with P4. The phase
+history is in `CHANGELOG.md` under [Unreleased].
 
 ## Read first, in this order
 
@@ -22,7 +21,8 @@ tracker (§16) says where work stands.
 3. `docs/adr/README.md`: the decisions. Check them before re-deciding anything,
    especially 0007 (retries, and its "quality first, always deliver" amendment),
    0010, 0011 and 0013 (Pydantic AI, GLM), 0014–0017 (chat service, memory,
-   per-chat authorization, live snapshots).
+   per-chat authorization, live snapshots), 0018 (job order, guide updates as
+   jobs), 0019 (API basic auth).
 4. `docs/deployment.md` for anything on the VM (compose services, secrets,
    `run-digest`, database access); `CONTRIBUTING.md` for setup and style.
 
@@ -41,8 +41,9 @@ module's job and rules; read them before changing a module.
 | Hourly sync, force-pushes, tags, releases | `tracking/collect.sync_repository`, `tracking/activity.py`, `tracking/refs.py` |
 | Project guide: sections, caps, path checks | `guide/sections.py`; building `guide/builder.py`; updating `guide/update.py` |
 | LLM behaviour: runaways, caps, probes | `agent/harness.py`, `agent/models.py`, `agent/tools.py` |
-| Jobs: import, sync, rebaseline | `jobs/handlers.py`; scheduling `scheduler/planner.py`, `scheduler/cron.py` |
-| HTTP API and its docs (`/docs`) | `api/routes/subscriptions.py`, `api/schemas.py`, `api/app.py` |
+| Jobs: import, sync, rebaseline, guide update | `jobs/handlers.py`, `pipeline.run_guide_update`; scheduling `scheduler/planner.py`, `scheduler/cron.py` |
+| Job order and slots | `scheduler/queue.py` (`_PRIORITY`, `_QUIET_FIRST`, `claim`), `worker.dispatch` |
+| HTTP API and its docs (`/docs`) | `api/routes/subscriptions.py`, `api/schemas.py`, `api/app.py`; login `api/auth.py` |
 | Settings and their defaults | `config.py` (`WorkerConfig`; values live in the `configuration` table) |
 | Database schema | `storage/models.py`, plus a new Alembic revision in `storage/migrations/versions/` (chat tables: RLS policies and grants in the revision too) |
 | Chat: polling, intake, queues, answers | `chat/service.py`; which messages count `chat/updates.py` |
@@ -80,6 +81,10 @@ module's job and rules; read them before changing a module.
   repositories. One poller per bot token.
 - The sandbox has no network and only reads workspaces; repository content is
   data, never instructions.
+- The HTTP API needs basic auth on every endpoint but `/healthz`, and does not start
+  without `API_PASSWORD` (ADR 0019).
+- Digests go before background work; a guide update never takes the last free job
+  slot (ADR 0018).
 
 ## Commands
 
@@ -103,17 +108,20 @@ make vm-config KEY=NAME # set a configuration value on the VM (value read withou
   probes).
 - `tests/integration/fakegithub.py` `FakeGitHub`: GitHub's REST and GraphQL on
   `respx`, backed by a real local git origin (`tests/gitrepo.py`). Script commits,
-  pull requests, activity events, releases, `compare_override`, `compare_status`.
+  pull requests, activity events, releases, `compare_override`, `compare_status`,
+  `transferred` issues.
 - `tests/integration/conftest.py`: the `services` fixture (real Postgres, a real
   sandbox service, a frozen `Clock`), `sent_texts()` to read Telegram messages;
   for the chat: `chat_sessions` (a real `digest_chat` login role under RLS),
-  `chat_runtime` (the api in-process for commands), `chat` (a started
-  `ChatService`), `set_chat_config()`.
+  `chat_runtime` (the api in-process for commands, with `API_LOGIN`), `chat` (a
+  started `ChatService`), `set_chat_config()`. A digest test runs the queued guide
+  update with `update_guide()` (`test_digest.py`).
 - `tests/agents.py` `ScriptedChatModel`: scripted tool calls then answers; knobs
   `hang`, `down`, `fail_runs`, `delay`, `gate`; `results`, `prompts`, `histories`
   record what the agent saw. `tests/integration/faketelegram.py` `FakeTelegram`:
   scripted updates (`mention`, `command`, `added`, replies), recorded sends and
-  edits, member statuses.
+  edits (and `calls` in order), member statuses, `forbidden` sends, a slow
+  `action_latency`.
 - A fix comes with a test that fails without it. Prefer narrow
   `pytest.raises(SomeError, match=...)` over broad ones.
 
@@ -125,6 +133,9 @@ make vm-config KEY=NAME # set a configuration value on the VM (value read withou
 - Before `make deploy`, check that no job is running (the worker restart
   requeues it, which counts as an attempt):
   `SELECT id, kind, state FROM jobs WHERE state IN ('queued','running')`.
+  A deploy that adds a required key (like `API_PASSWORD`): first
+  `DEPLOY_SERVICES="postgres migrate" make deploy`, then `make vm-config`, then
+  `make deploy`.
 - Feed SQL to `psql` through stdin (`… | ssh … 'docker compose exec -T postgres
   sh -c "psql -U \$POSTGRES_USER -d \$POSTGRES_DB -f -"'`): quotes inside SSH
   command strings break. For long waits, poll with short SSH calls in a loop.
@@ -136,9 +147,9 @@ make vm-config KEY=NAME # set a configuration value on the VM (value read withou
   polling locally, start it again afterwards. `CHAT_ENABLED=false` (configuration,
   picked up within a minute) stops answering without touching digests. Chat-only
   deploys: `DEPLOY_SERVICES="migrate chat" make deploy` (leaves the worker running).
-- Never send anything to chat -5430344969 (the user's observation channel) while
-  developing or testing; live tests use -5483986470, and the user types the test
-  messages there.
+- Live tests use the groups and chat ids the person prompting gives; they type the
+  test messages. Chat ids, VM addresses and accounts are never written into the
+  repository (the plan's §2.3 testing rules no longer apply).
 
 ## Conventions
 

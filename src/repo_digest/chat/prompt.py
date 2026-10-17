@@ -94,7 +94,7 @@ class Turn:
     """One question and the answer it got, as stored in the group's memory."""
 
     at: datetime
-    asker: str  # "Minh (@minh)"
+    asker: str  # "An (@an)"
     question: str
     answer: str
 

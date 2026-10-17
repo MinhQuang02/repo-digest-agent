@@ -43,7 +43,8 @@ async def _serve() -> None:
     telegram = TelegramClient(
         config.telegram_bot_token.get_secret_value(), max_wait=TELEGRAM_MAX_WAIT
     )
-    api = ManagementApi(settings.chat_api_url)
+    holder = ConfigHolder(config)
+    api = ManagementApi(settings.chat_api_url, credentials=holder.api_credentials)
     admin = AdminNotifier(telegram, config.telegram_admin_chat_id)
     runtime = ChatRuntime(
         sessions=sessions,
@@ -51,7 +52,7 @@ async def _serve() -> None:
         github=github,
         sandbox=SandboxClient(settings.sandbox_socket),
         api=api,
-        config=ConfigHolder(config),
+        config=holder,
         notes=AdminNotes(admin),
         data_dir=settings.data_dir,
         workspaces_dir=settings.data_dir / "workspaces",

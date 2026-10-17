@@ -27,7 +27,15 @@ def test_api_config_takes_only_its_keys() -> None:
         "github_token",
         "telegram_bot_token",
         "import_model_default",
+        "api_username",
+        "api_password",
     }
+
+
+def test_api_config_keys_match_the_api_view() -> None:
+    from repo_digest.config import API_CONFIG_KEYS
+
+    assert {k.lower() for k in API_CONFIG_KEYS} == set(ApiConfig.model_fields)
 
 
 def test_missing_keys_are_named_without_values() -> None:

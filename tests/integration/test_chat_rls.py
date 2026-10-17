@@ -170,12 +170,14 @@ async def test_the_chat_role_reads_only_its_configuration_keys(
         "GLM_API_KEY": "glm",
         "ANTHROPIC_API_KEY": "secret",
         "GITHUB_TOKEN": "gh",
+        "API_PASSWORD": "pw",  # for the management commands (ADR 0019)
+        "MAX_CONCURRENT_JOBS": "2",
     }.items():
         await set_config(engine, key, value)
     async with chat_sessions() as session:
         keys = sorted(await session.scalars(text("SELECT key FROM chat_configuration")))
-    assert keys == ["CHAT_ANSWER_TIMEOUT_SECONDS", "GITHUB_TOKEN", "GLM_API_KEY",
-                    "TELEGRAM_BOT_TOKEN"]  # fmt: skip
+    assert keys == ["API_PASSWORD", "CHAT_ANSWER_TIMEOUT_SECONDS", "GITHUB_TOKEN",
+                    "GLM_API_KEY", "TELEGRAM_BOT_TOKEN"]  # fmt: skip
 
 
 async def test_narrow_functions_for_recovery_retention_and_migration(

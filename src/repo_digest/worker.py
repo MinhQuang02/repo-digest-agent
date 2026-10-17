@@ -30,7 +30,7 @@ from repo_digest.scheduler import queue
 from repo_digest.scheduler.cron import Schedule
 from repo_digest.scheduler.planner import plan_digests, plan_syncs
 from repo_digest.storage.db import create_engine, session_factory
-from repo_digest.storage.models import Job, JobState, Run, RunResult, Subscription
+from repo_digest.storage.models import Job, JobKind, JobState, Run, RunResult, Subscription
 from repo_digest.telegram import messages
 from repo_digest.telegram.admin import AdminNotifier
 from repo_digest.telegram.client import TelegramClient
@@ -48,6 +48,7 @@ class Worker:
         self.heartbeat = Schedule.parse(config.heartbeat_cron, config.heartbeat_timezone)
         self.next_heartbeat = self.heartbeat.next_after(services.clock())
         self.tasks: set[asyncio.Task[None]] = set()
+        self.kinds: dict[asyncio.Task[None], str] = {}
         self.wake = asyncio.Event()
         self.next_sweep = services.clock()
         self.orphans: set[Path] = set()
@@ -120,17 +121,25 @@ class Worker:
             log.info("worker.data_dirs_removed", paths=removed)
 
     async def dispatch(self) -> None:
-        while len(self.tasks) < self.services.config.max_concurrent_jobs:
+        slots = self.services.config.max_concurrent_jobs
+        while len(self.tasks) < slots:
+            # Guide updates leave a slot free for digests and syncs (ADR 0018).
+            updates = sum(1 for kind in self.kinds.values() if kind == JobKind.GUIDE_UPDATE)
+            exclude = (JobKind.GUIDE_UPDATE,) if updates >= max(1, slots - 1) else ()
             async with self.services.sessions() as session, session.begin():
-                job = await queue.claim(session, self.worker_id, self.services.clock())
+                job = await queue.claim(
+                    session, self.worker_id, self.services.clock(), exclude=exclude
+                )
             if job is None:
                 return
             task = asyncio.create_task(self.execute(job))
             self.tasks.add(task)
+            self.kinds[task] = job.kind
             task.add_done_callback(self._job_done)
 
     def _job_done(self, task: asyncio.Task[None]) -> None:
         self.tasks.discard(task)
+        self.kinds.pop(task, None)
         self.wake.set()  # a slot is free: claim the next job without waiting a full poll
 
     async def execute(self, job: Job) -> None:

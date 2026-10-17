@@ -17,9 +17,13 @@
    attempt, the admin channel at once.
 5. The messages are rendered and stored, then sent one by one (each message_id is
    stored at once), then the checkpoint advances to ``pending`` in the same
-   transaction that marks the digest acknowledged.
-6. The guide is updated (ADR 0009); a failure only leaves ``guide_sha`` behind.
-7. The workspace is removed.
+   transaction that marks the digest acknowledged and, when there are analyses the
+   guide has not taken in yet, queues a ``guide_update`` job.
+6. The workspace is removed; the digest job ends and frees its slot.
+
+The guide update (ADR 0009) is a job of its own, run after the due digests
+(ADR 0018, ``run_guide_update``); a failure is retried and otherwise only leaves
+``guide_sha`` behind.
 """
 
 import asyncio
@@ -35,6 +39,7 @@ import structlog
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 from sqlalchemy import func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from repo_digest.agent.models import ModelDownError, check_model
 from repo_digest.agent.tools import CodeDeps
@@ -54,6 +59,7 @@ from repo_digest.storage.models import (
     GroupAnalysis,
     GuideVersion,
     Job,
+    JobKind,
     Run,
     Subscription,
     SubscriptionStatus,
@@ -116,9 +122,7 @@ async def run_digest(
                 services, info, open_digest, run_id
             )
             if open_digest.job_id == job.id:
-                details["guide"] = await _update_guide_safely(services, ctx, info, open_digest)
                 return details
-            # Otherwise the new digest's guide update covers this one's changes too.
         elif open_digest.job_id == job.id:
             digest = open_digest  # a retry of this job: same pending, reuse the analyses
         else:
@@ -130,10 +134,32 @@ async def run_digest(
     try:
         details |= await _produce(services, ctx, info, digest, workspace, job)
         details["delivery"] = await _deliver_and_ack(services, info, digest, run_id)
-        details["guide"] = await _update_guide_safely(services, ctx, info, digest, workspace)
     finally:
         await remove_workspace(workspace)
     return details
+
+
+async def run_guide_update(services: "Services", job: Job) -> dict[str, Any] | None:
+    """Update the guide with the analyses of the digests acknowledged since it was
+    written, at the latest acknowledged digest's HEAD. None when the subscription is
+    gone or importing."""
+    async with services.sessions() as session:
+        sub = await session.get(Subscription, job.subscription_id)
+        if sub is None or sub.status not in (SubscriptionStatus.ACTIVE, SubscriptionStatus.PAUSED):
+            return None
+        ctx = services.repo_context(sub)
+        info = _info(sub)
+        digest = await session.scalar(
+            select(Digest)
+            .where(Digest.subscription_id == sub.id, Digest.status == DigestStatus.ACKED)
+            .order_by(Digest.acked_at.desc(), Digest.id.desc())
+            .limit(1)
+        )
+    if digest is None:
+        return {"skipped": "no acknowledged digest"}
+    if digest.pending_sha == info.guide_sha:
+        return {"skipped": "the guide is current"}
+    return await _update_guide(services, ctx, info, digest)
 
 
 async def _start(
@@ -407,31 +433,42 @@ async def _deliver_and_ack(
         row = await session.get(Digest, digest.id, with_for_update=True)
         assert row is not None  # noqa: S101
         row.status, row.acked_at = DigestStatus.ACKED, services.clock()
+        guide = await _queue_guide_update(session, services, info)
     digest.status = DigestStatus.ACKED
     log.info("digest.acked", subscription_id=info.id, digest_id=digest.id, sha=digest.pending_sha)
-    return {"sent": len(pending), "checkpoint": (seq or 0) + 1, "sha": digest.pending_sha}
+    return {
+        "sent": len(pending), "checkpoint": (seq or 0) + 1, "sha": digest.pending_sha,
+        "guide_update": guide,
+    }  # fmt: skip
 
 
-async def _update_guide_safely(
-    services: "Services",
-    ctx: RepoContext,
-    info: SubInfo,
-    digest: Digest,
-    workspace: Path | None = None,
-) -> dict[str, Any]:
-    try:
-        return await _update_guide(services, ctx, info, digest, workspace)
-    except Exception as exc:  # the guide lags; the next update covers the range (ADR 0009)
-        error = f"{type(exc).__name__}: {str(exc)[:300]}"
-        log.warning("guide.update_failed", subscription_id=info.id, error=error)
-        await services.admin.notify(
-            messages.admin_note(f"#{info.id} {info.repo}: cập nhật guide thất bại ({error})")
+async def _queue_guide_update(session: AsyncSession, services: "Services", info: SubInfo) -> str:
+    """Queue the guide update if acknowledged analyses are newer than the guide."""
+    if info.guide_version_id is None:
+        return "no guide"
+    version = await session.get(GuideVersion, info.guide_version_id)
+    if version is None:
+        return "no guide"
+    behind = await session.scalar(
+        select(func.count())
+        .select_from(GroupAnalysis)
+        .join(Digest, Digest.id == GroupAnalysis.digest_id)
+        .where(
+            GroupAnalysis.subscription_id == info.id,
+            Digest.status == DigestStatus.ACKED,
+            Digest.acked_at >= version.created_at,
         )
-        return {"error": error}
+    )
+    if not behind:
+        return "nothing new for the guide"
+    queued = await queue.enqueue(
+        session, info.id, JobKind.GUIDE_UPDATE, scheduled_at=services.clock()
+    )
+    return "queued" if queued is not None else "already queued"
 
 
 async def _update_guide(
-    services: "Services", ctx: RepoContext, info: SubInfo, digest: Digest, workspace: Path | None
+    services: "Services", ctx: RepoContext, info: SubInfo, digest: Digest
 ) -> dict[str, Any]:
     if info.guide_version_id is None or services.sandbox is None:
         return {"skipped": "no guide"}
@@ -450,15 +487,21 @@ async def _update_guide(
             .order_by(GroupAnalysis.id)
         )
         analyses = [{"group": key, **analysis} for key, analysis in rows]
+        # Commits that force-pushes removed, from every digest the guide has not seen.
+        reports = await session.scalars(
+            select(Digest.report).where(
+                Digest.subscription_id == info.id,
+                Digest.status == DigestStatus.ACKED,
+                Digest.acked_at >= version.created_at,
+            )
+        )
+        removed = list(dict.fromkeys(sha for r in reports for sha in r.get("removed") or []))
     if not analyses:
         return {"skipped": "no analysed changes since the guide"}
     sub_dir = services.subscription_dir(info.id)
     sections = parse_guide(read_version(sub_dir, version.path))
-    own = workspace is None or not await asyncio.to_thread(workspace.exists)
-    if own:
-        workspace = services.workspaces_dir / f"{info.id}-guide-{digest.pending_sha[:12]}"
-        await create_workspace(ctx.mirror, digest.pending_sha, workspace)
-    assert workspace is not None  # noqa: S101
+    workspace = services.workspaces_dir / f"{info.id}-guide-{digest.pending_sha[:12]}"
+    await create_workspace(ctx.mirror, digest.pending_sha, workspace)
     config = services.config
     try:
         model, settings, label = services.model_factory()("glm")
@@ -477,7 +520,7 @@ async def _update_guide(
             new_sections, changes = await update_guide(
                 model, settings, deps, repo=info.repo, old_sha=version.sha,
                 new_sha=digest.pending_sha, sections=sections, analyses=analyses,
-                rewritten=list(digest.report.get("removed") or []), root=workspace,
+                rewritten=removed, root=workspace,
             )  # fmt: skip
             if problems := check_guide(workspace, new_sections):
                 raise RuntimeError("updated guide failed its check: " + "; ".join(problems)[:500])
@@ -493,8 +536,7 @@ async def _update_guide(
                 f"no valid update within {limit} s ({deps.stats.requests} responses)"
             ) from None
     finally:
-        if own:
-            await remove_workspace(workspace)
+        await remove_workspace(workspace)
     markdown = assemble(info.repo, digest.pending_sha, label, new_sections, services.clock())
     path = await write_version(sub_dir, digest.pending_sha, markdown)
     tokens = sum(len(text) // 4 for text in new_sections.values())
@@ -729,4 +771,4 @@ def _info(sub: Subscription) -> SubInfo:
     )
 
 
-__all__ = ["DigestHeldError", "build_view", "run_digest"]
+__all__ = ["DigestHeldError", "build_view", "run_digest", "run_guide_update"]

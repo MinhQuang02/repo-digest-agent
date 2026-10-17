@@ -170,11 +170,13 @@ async def compact(runtime: ChatRuntime, chat_id: int) -> dict[str, Any] | None:
     update = await _summarize(runtime, chat_id, memory.summary, fold, members, askers)
     async with scoped(runtime.sessions, chat_id) as session:
         row = await session.get(ChatMemory, chat_id, with_for_update=True)
+        if (row.covers_message_id if row else 0) != memory.covers:
+            return None  # compacted meanwhile
+        if await session.get(ChatMessage, fold[-1].last_id) is None:
+            return None  # /forget ran meanwhile: what was folded must not come back
         if row is None:
             row = ChatMemory(chat_id=chat_id, summary="", covers_message_id=0, version=0, tokens=0)
             session.add(row)
-        if row.covers_message_id != memory.covers:
-            return None  # cleared (/forget) or compacted meanwhile
         row.summary = update.summary.strip()
         row.covers_message_id = fold[-1].last_id
         row.version += 1
