@@ -48,6 +48,7 @@ class ScriptedGuideModel:
         self.failing_groups: set[str] = set()  # group keys whose analysis always fails
         self.compose_failures = 0  # composition requests that fail before one succeeds
         self.update_failures = 0  # guide-update requests that fail before one succeeds
+        self.update_text = SECTION_TEXT  # what a guide update writes in every section it replaces
         self.down = False  # every request fails, as with an unreachable endpoint
         self.hang = False  # every request waits forever, as with a silent endpoint
         self.before_analysis: Callable[[], object] | None = None  # runs on analysis requests
@@ -90,8 +91,11 @@ class ScriptedGuideModel:
             if self.update_failures > 0:
                 self.update_failures -= 1
                 raise ConnectionError("peer closed connection")
+            stale = re.findall(r"^- (\w+): ", prompt.partition("<stale_sections>")[2], re.MULTILINE)
+            text = self.update_text
             yield _final(info, {"updates": [
-                {"section": "recent_changes", "markdown": SECTION_TEXT, "reason": "new changes"},
+                {"section": "recent_changes", "markdown": text, "reason": "new changes"},
+                *({"section": name, "markdown": text, "reason": "paths moved"} for name in stale),
             ]})  # fmt: skip
             return
         if info.output_tools and "<analyses>" in prompt:

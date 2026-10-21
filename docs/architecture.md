@@ -394,6 +394,12 @@ with a fixed structure and a size that stays stable over time.
 - GLM returns replacement sections (recent changes always, at most two others
   that became wrong); the harness validates each one before writing a new
   version (`guide/update.py`).
+- Sections that no longer pass their check at the new SHA (they cite paths that
+  were moved or removed) are stale: code finds them first, the agent must rewrite
+  them, and they do not count toward the two. When the stale sections and recent
+  changes add up to more than half of `GLM_MAX_TOKENS` by their caps (more than
+  one response holds), a `rebaseline` is queued instead and the admin channel
+  told.
 - If `removed` contains commits from before the checkpoint (rewritten history),
   the agent re-checks the affected sections.
 - A failed update leaves `guide_sha` behind the checkpoint; the next update
@@ -547,9 +553,11 @@ message type.
    are newer than the guide, run after the due digests
    ([ADR 0018](adr/0018-digests-first-guide-updates-last.md)): with the analyses
    acknowledged since the current guide version, at the latest acknowledged HEAD,
-   "recent major changes" is rewritten, at most two other sections are replaced
-   and only when they became wrong (an optional `GUIDE_UPDATE_TIMEOUT_SECONDS`,
-   none by default). A failed job is retried (1, 5, 15 min), then reported to the
+   "recent major changes" and every stale section (citing paths moved or removed)
+   are rewritten, at most two other sections are replaced and only when they
+   became wrong; too many stale sections queue a rebaseline instead (§8). An
+   optional `GUIDE_UPDATE_TIMEOUT_SECONDS` applies
+   (none by default). A failed job is retried (1, 5, 15 min), then reported to the
    admin channel; it only leaves `guide_sha` behind, and the next update covers the
    range.
 8. Retries: 15 min, 30 min, 1 h, 2 h, 4 h, … until an hour before the next run.

@@ -46,9 +46,9 @@ from repo_digest.agent.tools import CodeDeps
 from repo_digest.digest.analysis import AnalysisRun, GroupAnalysisResult, analyze_groups
 from repo_digest.digest.compose import DigestDraft, compose, fallback_draft
 from repo_digest.digest.groups import ChangeGroup, load_groups
-from repo_digest.guide.sections import assemble, check_guide
+from repo_digest.guide.sections import BY_NAME, assemble, check_guide
 from repo_digest.guide.store import read_version, write_version
-from repo_digest.guide.update import parse_guide, update_guide
+from repo_digest.guide.update import ALWAYS, parse_guide, stale_sections, update_guide
 from repo_digest.guide.workspace import create_workspace, remove_workspace
 from repo_digest.scheduler import queue
 from repo_digest.storage.models import (
@@ -504,6 +504,12 @@ async def _update_guide(
     await create_workspace(ctx.mirror, digest.pending_sha, workspace)
     config = services.config
     try:
+        # Sections citing paths that were moved or removed must be rewritten (ADR 0009).
+        # When that is more than one response can hold, a rebaseline rebuilds the guide.
+        stale = await asyncio.to_thread(stale_sections, workspace, sections)
+        rewrite = sum(BY_NAME[name].cap for name in {*stale, ALWAYS})
+        if rewrite > config.glm_max_tokens // 2:
+            return await _rebaseline_instead(services, info, sorted(stale))
         model, settings, label = services.model_factory()("glm")
         deps = CodeDeps(
             sandbox=services.sandbox,
@@ -520,7 +526,7 @@ async def _update_guide(
             new_sections, changes = await update_guide(
                 model, settings, deps, repo=info.repo, old_sha=version.sha,
                 new_sha=digest.pending_sha, sections=sections, analyses=analyses,
-                rewritten=removed, root=workspace,
+                rewritten=removed, root=workspace, stale=stale,
             )  # fmt: skip
             if problems := check_guide(workspace, new_sections):
                 raise RuntimeError("updated guide failed its check: " + "; ".join(problems)[:500])
@@ -553,6 +559,27 @@ async def _update_guide(
             sub.guide_version_id, sub.guide_sha = row.id, digest.pending_sha
     log.info("guide.updated", subscription_id=info.id, sha=digest.pending_sha, changes=changes)
     return {"path": path, "tokens": tokens, "changes": changes}
+
+
+async def _rebaseline_instead(
+    services: "Services", info: SubInfo, stale: list[str]
+) -> dict[str, Any]:
+    """Too many sections went stale for one update: queue a rebaseline and say so."""
+    async with services.sessions() as session, session.begin():
+        sub = await session.get(Subscription, info.id)
+        model = sub.import_model if sub is not None else "glm"
+        queued = await queue.enqueue(
+            session, info.id, JobKind.REBASELINE, scheduled_at=services.clock(),
+            payload={"model": model},
+        )  # fmt: skip
+    log.warning("guide.rebaseline_queued", subscription_id=info.id, stale=stale)
+    await services.admin.notify(
+        messages.admin_note(
+            f"#{info.id} {info.repo}: {len(stale)} mục guide trích đường dẫn đã bị dời hoặc "
+            f"xoá ({', '.join(stale)}), quá nhiều để cập nhật một lần; đã xếp rebaseline."
+        )
+    )
+    return {"skipped": "too many stale sections", "stale": stale, "rebaseline": bool(queued)}
 
 
 async def _send_chat(

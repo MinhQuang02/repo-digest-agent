@@ -5,7 +5,13 @@ from repo_digest.digest.analysis import GroupAnalysisResult, check_analysis
 from repo_digest.digest.compose import DigestDraft, DigestEntry, check_coverage, fallback_draft
 from repo_digest.digest.groups import ChangeGroup
 from repo_digest.guide.sections import SECTIONS, assemble
-from repo_digest.guide.update import GuideUpdate, SectionUpdate, check_update, parse_guide
+from repo_digest.guide.update import (
+    GuideUpdate,
+    SectionUpdate,
+    check_update,
+    parse_guide,
+    stale_sections,
+)
 from tests.agents import SECTION_TEXT
 
 
@@ -65,6 +71,36 @@ def test_guide_round_trip_and_update_checks(tmp_path: Path) -> None:
         for name in ("recent_changes", "overview", "architecture", "hot_spots")
     ])  # fmt: skip
     assert any("at most 2 sections" in p for p in check_update(too_many, tmp_path))
+
+
+def test_stale_sections_must_be_rewritten_and_do_not_count_toward_the_cap(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "python").mkdir()
+    (tmp_path / "python" / "app.py").write_text("print(1)\n")
+    (tmp_path / "README.md").write_text("# Demo\n")
+    moved = SECTION_TEXT.replace("python/app.py", "experimental/router/app.py")
+    sections = {s.name: SECTION_TEXT for s in SECTIONS} | {
+        "overview": moved, "architecture": moved, "hot_spots": moved, "recent_changes": moved,
+    }  # fmt: skip
+
+    stale = stale_sections(tmp_path, sections)
+
+    assert sorted(stale) == ["architecture", "hot_spots", "overview"]  # recent: always rewritten
+    assert any("experimental/router/app.py" in issue for issue in stale["overview"])
+
+    def update(*names: str) -> GuideUpdate:
+        return GuideUpdate.model_validate({"updates": [
+            {"section": n, "markdown": SECTION_TEXT, "reason": "x"}
+            for n in ("recent_changes", *names)
+        ]})  # fmt: skip
+
+    forgot = check_update(update("overview"), tmp_path, stale)
+    assert any("stale sections too (architecture, hot_spots)" in p for p in forgot)
+    assert check_update(update(*stale, "module_map", "conventions"), tmp_path, stale) == []
+    three = update(*stale, "module_map", "conventions", "direction")
+    too_many = check_update(three, tmp_path, stale)
+    assert any("at most 2 sections besides recent_changes and the stale" in p for p in too_many)
 
 
 def test_fallback_draft_keeps_notable_groups_with_their_summaries() -> None:

@@ -25,7 +25,7 @@ from repo_digest.storage.models import (
     TagSnapshot,
 )
 from repo_digest.telegram.client import TelegramError
-from tests.agents import ScriptedGuideModel
+from tests.agents import SECTION_TEXT, ScriptedGuideModel
 from tests.integration.conftest import (
     ADMIN_CHAT,
     TELEGRAM,
@@ -145,6 +145,58 @@ async def test_a_slow_guide_update_gives_up_and_keeps_the_guide(
         kept = await session.get(Subscription, sub.id)
     assert kept is not None
     assert kept.guide_sha == sub.guide_sha
+
+
+async def test_sections_citing_a_moved_path_are_rewritten_beyond_the_cap(
+    services: Services,
+    mock_http: respx.MockRouter,
+    github: FakeGitHub,
+    guide_model: ScriptedGuideModel,
+) -> None:
+    sub = await imported(services, mock_http)  # every section cites python/app.py
+    moved = github.origin.commit(
+        "refactor: move the app (#4)", {"python/app.py": None, "python/main.py": "print(1)\n"}
+    )
+    github.pull_request(4, moved)
+    guide_model.update_text = SECTION_TEXT.replace("python/app.py", "python/main.py")
+    roomy = replace(services, config=services.config.model_copy(update={"glm_max_tokens": 40_000}))
+    await handle(roomy, await new_job(services, sub, JobKind.DIGEST))
+
+    guide = await update_guide(roomy)
+
+    replaced = {c["section"] for c in guide.details["changes"]}
+    assert len(replaced) == 10  # recent_changes and the nine stale sections, in one update
+    async with services.sessions() as session:
+        updated = await session.get(Subscription, sub.id)
+    assert updated is not None
+    assert updated.guide_sha == moved
+
+
+async def test_too_many_stale_sections_queue_a_rebaseline(
+    services: Services,
+    mock_http: respx.MockRouter,
+    github: FakeGitHub,
+    guide_model: ScriptedGuideModel,
+) -> None:
+    sub = await imported(services, mock_http)
+    moved = github.origin.commit(
+        "refactor: move the app (#4)", {"python/app.py": None, "python/main.py": "print(1)\n"}
+    )
+    github.pull_request(4, moved)
+    await handle(services, await new_job(services, sub, JobKind.DIGEST))
+
+    guide = await update_guide(services)  # nine sections: more than one response holds
+
+    assert guide.details["skipped"] == "too many stale sections"
+    assert len(guide.details["stale"]) == 9
+    assert guide_model.requests["guide-update"] == 0  # no doomed agent run
+    async with services.sessions() as session:
+        queued = await session.scalar(
+            select(Job).where(Job.kind == JobKind.REBASELINE, Job.state == JobState.QUEUED)
+        )
+    assert queued is not None
+    assert queued.payload == {"model": "glm"}
+    assert any("đã xếp rebaseline" in t for t in sent_texts(mock_http, ADMIN_CHAT))
 
 
 async def test_a_failed_delivery_resumes_without_redoing_the_analysis(

@@ -1,6 +1,6 @@
 # ADR 0009: The guide tracks its own SHA
 
-- Status: Accepted (the update runs as its own job since [ADR 0018](0018-digests-first-guide-updates-last.md))
+- Status: Accepted (the update runs as its own job since [ADR 0018](0018-digests-first-guide-updates-last.md); amended 2026-10-21 for stale sections)
 - Date: 2026-10-15
 
 ## Context
@@ -27,3 +27,17 @@ noticing.
   holds, and the lag between `guide_sha` and the checkpoint is measurable (metric
   plus admin alert if it persists).
 - An update after a failure may cover more than one digest's worth of changes.
+
+## Amendment (2026-10-21): stale sections
+
+A refactor that moved a directory (sglang moved `experimental/sgl-router` to
+`sgl-router`) left five sections citing a path that no longer existed. An update
+may replace only recent changes and two other sections, while the whole guide must
+pass its checks, so every update failed and the guide stayed behind for good.
+
+- Before the agent runs, code checks every section at the new SHA. Sections that
+  fail (stale: they cite paths that were moved or removed) are listed in the prompt,
+  must be rewritten, and do not count toward the two optional replacements.
+- When the stale sections and recent changes need more output than half of
+  `GLM_MAX_TOKENS` by their caps, the update queues a `rebaseline` instead of an
+  agent run that could not finish, and tells the admin channel.

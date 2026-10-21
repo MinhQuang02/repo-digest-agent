@@ -36,6 +36,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     pauses and resumes subscriptions on repository or chat problems. Guide
     building and digests are placeholders.
   - Docker image, `compose.yaml` (VM) and `compose.dev.yaml`; `scripts/vm-set-config.sh`.
+- Guide updates rewrite stale sections: sections citing paths that a refactor moved
+  or removed are found by code, must be rewritten, and do not count toward the two
+  optional replacements; when that is more than one response holds, a rebaseline
+  is queued instead and the admin channel told (ADR 0009 amendment). Before, such
+  an update failed every time and the guide stayed behind.
 - After the first live day of phase C:
   - HTTP basic authentication on every API endpoint but `/healthz`, documentation
     included (`API_USERNAME`, default `admin`, and `API_PASSWORD` in the
