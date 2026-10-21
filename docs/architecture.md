@@ -625,7 +625,9 @@ sync, refreshed by the worker after a sync or an import and retired after a grac
 period ([ADR 0017](adr/0017-live-snapshots-for-the-chat-agent.md)).
 
 The run follows the harness of §9 (streaming, idle timeout, runaway retries,
-per-response logs, old tool outputs stubbed). A failed run is run again while time
+per-response logs). Old tool outputs are stubbed only once the question's history
+passes `CHAT_TRIM_ABOVE_TOKENS` (60k by default), and then all at once, so the prompt
+stays on the provider's cache (ADR 0015 amendment). A failed run is run again while time
 remains, after a model probe; a dead model ends the question with its own text. The
 answer is checked: not empty, no HTML, not cut off, within `CHAT_MAX_ANSWER_CHARS`
 unless the asker wants detail, and always within three Telegram messages; otherwise
@@ -643,7 +645,9 @@ digest, guide SHA, the guide overview's first paragraph); the rolling summary an
 verbatim recent turns (questions and final answers as user and assistant messages,
 each question stamped with an absolute time); then the new turn (current time and
 weekday in the group's time zone, the asker and their profile, the digest or answer it
-replies to, the question).
+replies to, the question). The GLM endpoint caches prefixes automatically (no
+`cache_control`; a new prefix hits from about 30 s after it was first sent and still
+after 12 minutes), so a group's follow-up questions start on the cache.
 
 Memory is per group. Past `CHAT_HISTORY_MAX_TOKENS` of verbatim turns, one GLM run
 folds the oldest into the summary (keeping `CHAT_HISTORY_KEEP_TOKENS`) and updates the

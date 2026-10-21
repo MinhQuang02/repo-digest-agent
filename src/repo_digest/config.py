@@ -196,6 +196,10 @@ class ChatConfig(LlmConfig, ApiCredentials):
     chat_summary_max_tokens: int = Field(default=2000, ge=200)
     chat_profile_max_tokens: int = Field(default=300, ge=50)
     chat_max_answer_chars: int = Field(default=3500, ge=500)
+    # Old tool outputs of a question are stubbed only past this size (estimated
+    # tokens), all at once, so the prompt stays on the provider's cache; 0 stubs them
+    # at every request as the digest agents do (ADR 0015 amendment).
+    chat_trim_above_tokens: int = Field(default=60_000, ge=0)
     # Bounded GLM reasoning per request (Anthropic format); 0 leaves it off (ADR 0013).
     chat_thinking_budget: int = Field(default=0, ge=0)
     chat_default_cron: str = "0 8 * * *"

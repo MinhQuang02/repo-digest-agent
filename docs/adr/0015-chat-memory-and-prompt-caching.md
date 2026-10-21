@@ -1,6 +1,6 @@
 # ADR 0015: Chat memory and prompt caching
 
-- Status: Accepted
+- Status: Accepted (amended 2026-10-21: tool-output stubbing)
 - Date: 2026-10-16
 
 ## Context
@@ -62,6 +62,24 @@ same messages.
 - The cache is broken once a day by the group context (last digest) and at each
   compaction; between them every question extends the cached prefix.
 - The agent cannot see what members said without addressing it; askers restate it.
+
+## Amendment (2026-10-21): stubbing tool outputs breaks the cache
+
+Measured on the live service: within a question, the harness rule that replaces tool
+outputs older than the last ten messages with a stub changed one message in the
+middle of the prompt at every request once a question had made about five rounds of
+tool calls. Everything after it missed the cache: in a sample of 18 requests this was
+about 39 % of the uncached input, more than the new content itself. An experiment on
+the endpoint also showed that it rejects explicit `cache_control` (HTTP 400), caches
+a prefix automatically from about 30 s after it is first sent, and keeps it for at
+least 12 minutes.
+
+- The chat agent stubs old tool outputs only when the question's history passes
+  `CHAT_TRIM_ABOVE_TOKENS` (estimated tokens, 60k by default), and then all of them
+  at once; the run keeps the stubbed history, so the size falls back under the limit
+  and the prefix holds again. `0` restores per-request stubbing.
+- The digest agents keep per-request stubbing: their runs are short and already hit
+  the cache well.
 
 ## Alternatives considered
 

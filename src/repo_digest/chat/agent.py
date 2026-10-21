@@ -1,7 +1,10 @@
 """The chat agent's run (plan §8.6, §8.7).
 
 - GLM through the harness of ADR 0010: streamed requests with the idle timeout,
-  runaway responses retried alone, per-response logs, old tool outputs stubbed.
+  runaway responses retried alone, per-response logs. Old tool outputs are stubbed
+  only once the question's history passes ``CHAT_TRIM_ABOVE_TOKENS``, then all at
+  once: stubbing one output per request would change the prompt in the middle and
+  lose the provider's cache for everything after it at every request.
 - The tools are read-only and bound to the group's scope (``chat.tools``).
 - The answer is checked before it is accepted: not empty, no HTML, not cut off,
   within ``CHAT_MAX_ANSWER_CHARS`` unless the asker wants detail, and always within
@@ -23,7 +26,7 @@ from pydantic_ai.capabilities import ProcessHistory
 from pydantic_ai.messages import ModelMessage, PartStartEvent, TextPart
 from pydantic_ai.settings import ModelSettings
 
-from repo_digest.agent.harness import ResponseLogger, trim_old_tool_results
+from repo_digest.agent.harness import ResponseLogger, history_chars, trim_old_tool_results
 from repo_digest.agent.models import ModelDownError, probe_model
 from repo_digest.chat import messages
 from repo_digest.chat.deps import ChatDeps
@@ -107,7 +110,7 @@ async def answer(
         model_settings=settings,
         retries={"tools": 3, "output": 4},
         capabilities=[
-            ProcessHistory(trim_old_tool_results),
+            ProcessHistory(trim_when_large),
             ResponseLogger(planning_max_tokens=config.agent_planning_max_tokens),
         ],
     )
@@ -168,6 +171,16 @@ async def answer(
         return Answer(result.output, deps.focus, stats)
     assert last_error is not None  # noqa: S101
     raise last_error
+
+
+def trim_when_large(ctx: RunContext[ChatDeps], messages: list[ModelMessage]) -> list[ModelMessage]:
+    """Stub the old tool outputs only past the size limit, and then every one of them:
+    the cache breaks once instead of at every request. The stubbed history is kept by
+    the run, so the size falls back under the limit."""
+    limit = ctx.deps.runtime.settings.chat_trim_above_tokens * 3  # characters, as estimated
+    if history_chars(messages) <= limit:
+        return messages
+    return trim_old_tool_results(ctx, messages)
 
 
 def answer_problems(

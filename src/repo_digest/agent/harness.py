@@ -10,7 +10,8 @@
   planning request should only call tools, and GLM's runaways happen there (P0
   report §4), so one costs about a minute instead of several.
 - Old tool outputs are replaced by stubs (``trim_old_tool_results``), keeping the
-  prompt prefix stable for provider caching.
+  prompt prefix stable for provider caching. Long runs that should stay on the
+  cache trim only past a size, and then all at once (``history_chars``).
 """
 
 import dataclasses
@@ -27,10 +28,12 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    RetryPromptPart,
     TextPart,
     ThinkingPart,
     ToolCallPart,
     ToolReturnPart,
+    UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext
 
@@ -176,6 +179,23 @@ def trim_old_tool_results(ctx: RunContext[Any], messages: list[ModelMessage]) ->
             parts.append(part)
         trimmed.append(dataclasses.replace(message, parts=parts))
     return trimmed
+
+
+def history_chars(messages: list[ModelMessage]) -> int:
+    """The characters of a history's text, tool arguments and tool outputs."""
+    total = 0
+    for message in messages:
+        for part in message.parts:
+            if isinstance(part, UserPromptPart | TextPart | ThinkingPart):
+                content = part.content
+            elif isinstance(part, ToolReturnPart | RetryPromptPart):
+                content = part.content if isinstance(part.content, str) else str(part.content)
+            elif isinstance(part, ToolCallPart):
+                content = part.args if isinstance(part.args, str) else str(part.args)
+            else:
+                continue
+            total += len(content) if isinstance(content, str) else len(str(content))
+    return total
 
 
 async def drain(_ctx: RunContext[Any], events: AsyncIterable[Any]) -> None:

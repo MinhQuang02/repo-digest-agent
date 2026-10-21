@@ -36,6 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     pauses and resumes subscriptions on repository or chat problems. Guide
     building and digests are placeholders.
   - Docker image, `compose.yaml` (VM) and `compose.dev.yaml`; `scripts/vm-set-config.sh`.
+- Chat agent: old tool outputs are stubbed only past `CHAT_TRIM_ABOVE_TOKENS` (60k
+  estimated tokens) and then all at once, instead of one at every request, which
+  broke the provider's prompt cache in the middle of long questions (ADR 0015
+  amendment).
 - Guide updates rewrite stale sections: sections citing paths that a refactor moved
   or removed are found by code, must be rewritten, and do not count toward the two
   optional replacements; when that is more than one response holds, a rebaseline
