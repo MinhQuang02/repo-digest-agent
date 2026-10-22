@@ -91,9 +91,10 @@ class ResponseLogger(AbstractCapability[Any]):
         self.started = time.monotonic()
         if self.planning_max_tokens and not _productive(request_context.messages):
             settings: dict[str, Any] = dict(request_context.model_settings or {})
-            settings["max_tokens"] = min(
-                int(settings.get("max_tokens", self.planning_max_tokens)), self.planning_max_tokens
-            )
+            # A thinking budget must stay below max_tokens; it bounds the reasoning then.
+            thinking = settings.get("anthropic_thinking") or {}
+            cap = self.planning_max_tokens + int(thinking.get("budget_tokens", 0))
+            settings["max_tokens"] = min(int(settings.get("max_tokens", cap)), cap)
             request_context = dataclasses.replace(request_context, model_settings=settings)  # type: ignore[arg-type]
         return request_context
 
@@ -141,11 +142,21 @@ class ResponseLogger(AbstractCapability[Any]):
 
 
 def _productive(messages: list[ModelMessage]) -> bool:
-    """Whether the model already answered with text or tool calls in this run."""
+    """Whether the model already answered with text or tool calls in this run.
+
+    The run starts at the last user prompt: earlier turns (a chat's memory) hold
+    answers too, and must not lift the planning cap.
+    """
+    start = 0
+    for index, message in enumerate(messages):
+        if isinstance(message, ModelRequest) and any(
+            isinstance(part, UserPromptPart) for part in message.parts
+        ):
+            start = index
     return any(
         isinstance(message, ModelResponse)
         and any(isinstance(part, TextPart | ToolCallPart) for part in message.parts)
-        for message in messages
+        for message in messages[start:]
     )
 
 

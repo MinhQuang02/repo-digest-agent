@@ -45,6 +45,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   optional replacements; when that is more than one response holds, a rebaseline
   is queued instead and the admin channel told (ADR 0009 amendment). Before, such
   an update failed every time and the guide stayed behind.
+- The planning output cap (`AGENT_PLANNING_MAX_TOKENS`) now applies to chat
+  questions in groups with memory: the answers of earlier turns no longer count as
+  the run's first useful response. Before, a question's first request could reason
+  for minutes (10.8k tokens, 6 minutes, then a timeout). With `CHAT_THINKING_BUDGET`
+  set, the cap leaves room for the thinking budget.
 - After the first live day of phase C:
   - HTTP basic authentication on every API endpoint but `/healthz`, documentation
     included (`API_USERNAME`, default `admin`, and `API_PASSWORD` in the

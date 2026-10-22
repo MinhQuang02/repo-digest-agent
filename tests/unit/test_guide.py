@@ -5,7 +5,15 @@ from typing import Any
 
 import pytest
 from pydantic_ai import ModelRetry
-from pydantic_ai.messages import ModelResponse, TextPart, ThinkingPart, ToolCallPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ThinkingPart,
+    ToolCallPart,
+    UserPromptPart,
+)
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.usage import RequestUsage
 
@@ -184,6 +192,48 @@ async def test_planning_requests_get_a_small_output_cap() -> None:
         ctx, context(response(ToolCallPart("list_dir", {"path": "."})))
     )
     assert working.model_settings == {"max_tokens": 16000}
+
+
+async def test_the_planning_cap_ignores_the_answers_of_earlier_turns() -> None:
+    logger = ResponseLogger(planning_max_tokens=4096)
+    ctx: Any = SimpleNamespace(deps=None)
+    memory: list[ModelMessage] = [ask("Có commit nào về Gemma?"), response(TextPart("Có, hai."))]
+
+    def context(*messages: Any) -> Any:
+        return ModelRequestContext(
+            model=None,  # type: ignore[arg-type]
+            messages=[*memory, ask("Còn DeepSeek?"), *messages],
+            model_settings={"max_tokens": 16000},
+            model_request_parameters=None,  # type: ignore[arg-type]
+        )
+
+    first = await logger.before_model_request(ctx, context())
+    assert first.model_settings == {"max_tokens": 4096}
+    working = await logger.before_model_request(
+        ctx, context(response(ToolCallPart("git_log", {"query": "deepseek"})))
+    )
+    assert working.model_settings == {"max_tokens": 16000}
+
+
+async def test_the_planning_cap_leaves_room_for_a_thinking_budget() -> None:
+    logger = ResponseLogger(planning_max_tokens=4096)
+    ctx: Any = SimpleNamespace(deps=None)
+    thinking = {"type": "enabled", "budget_tokens": 8000}
+    settings: Any = {"max_tokens": 16000, "anthropic_thinking": thinking}
+    request = ModelRequestContext(
+        model=None,  # type: ignore[arg-type]
+        messages=[ask("Câu hỏi?")],
+        model_settings=settings,
+        model_request_parameters=None,  # type: ignore[arg-type]
+    )
+
+    capped = await logger.before_model_request(ctx, request)
+
+    assert capped.model_settings == {"max_tokens": 12096, "anthropic_thinking": thinking}
+
+
+def ask(text: str) -> ModelRequest:
+    return ModelRequest(parts=[UserPromptPart(text)])
 
 
 # Building a guide
