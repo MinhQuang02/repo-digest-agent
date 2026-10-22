@@ -12,6 +12,7 @@ from sqlalchemy import select
 from repo_digest.chat.runtime import ChatRuntime
 from repo_digest.chat.service import ChatService
 from repo_digest.chat.tools import TOOLS
+from repo_digest.chat.tools.common import CLOSED, LAST_ROUND
 from repo_digest.gitmirror.mirror import GitLimits, Mirror
 from repo_digest.guide.sections import SECTIONS, assemble
 from repo_digest.guide.store import write_version
@@ -370,7 +371,7 @@ async def test_a_question_waits_for_nothing_when_no_snapshot_exists(
     assert chat_model.requests["answer"] == 1
 
 
-async def test_past_the_tool_budget_the_next_request_may_only_answer(
+async def test_past_the_tool_budget_the_tools_close_and_only_insisting_turns_them_off(
     services: Services,
     github: FakeGitHub,
     telegram: FakeTelegram,
@@ -386,7 +387,35 @@ async def test_past_the_tool_budget_the_next_request_may_only_answer(
 
     await run_question(chat, telegram, clock)
 
-    # 2 tools, then 4 (past the budget of 3): the next request may only answer.
-    assert chat_model.tool_choices == [None, "none"]
-    assert any("exploration calls" in r for r in chat_model.results)  # the reminder came
+    # 2 tools, then 4 (past the budget of 3, with the reminder): closed. The next request
+    # is unchanged (its prefix stays cached) and the tools refuse; only after that refused
+    # round does the request turn the tools off (`tool_choice` none: no cache).
+    assert chat_model.tool_choices == [None, None, "none"]
+    assert any("exploration calls" in r for r in chat_model.results[2:4])  # the reminder
+    assert chat_model.results[4:] == [CLOSED, CLOSED]
+    assert "Đây là câu trả lời ngắn." in telegram.edits[-1]["text"]
+
+
+async def test_past_the_rounds_of_tool_calls_the_last_results_say_so_and_the_cache_holds(
+    services: Services,
+    github: FakeGitHub,
+    telegram: FakeTelegram,
+    chat: ChatService,
+    chat_runtime: ChatRuntime,
+    chat_model: ScriptedChatModel,
+    clock: Clock,
+) -> None:
+    await followed(services, github)
+    set_chat_config(chat_runtime, chat_tool_rounds=3)
+    chat_model.calls = [("git_log", {})]  # one call per round, far under the tool budget
+    chat_model.explore = chat_model.stops_when_told = True
+
+    await run_question(chat, telegram, clock)
+
+    # Rounds 1-3 call tools, the third result says it was the last round, and the fourth
+    # request answers with the tools still declared: `tool_choice` never changed.
+    assert chat_model.tool_choices == [None, None, None]
+    assert len(chat_model.results) == 3
+    assert chat_model.results[2].endswith(LAST_ROUND)
+    assert not any(LAST_ROUND in r for r in chat_model.results[:2])
     assert "Đây là câu trả lời ngắn." in telegram.edits[-1]["text"]

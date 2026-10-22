@@ -69,6 +69,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   behaviour of `thinking` (ADR 0013 amendment); `guide_update` jobs, log events, the
   read-only role's tables, the chat service in the README, VM command forms and
   test knobs in `CLAUDE.md`.
+- Chat answers made fast (the user's decision: questions must be answered quickly, a
+  little less depth is acceptable; ADR 0013 and 0015 amendments). On 16 real questions
+  of every kind, 2 runs each, with the real tools and memory: median 21.5 s instead of
+  123 s, 90th percentile 42 s instead of 234 s, no timeout instead of one in 16.
+  - `CHAT_THINKING_BUDGET` defaults to 1024: GLM answers almost without reasoning;
+    memory compaction follows the same switch.
+  - The system prompt asks for planned, parallel lookups (one or two rounds), answers
+    of about 1,000 characters, names only what a tool showed, releases checked at
+    their tag rather than from merge dates, and conditions checked in the code
+    before comparisons: the accuracy that reasoning used to bring on such questions.
+  - `CHAT_TOOL_BUDGET` 25 → 15 and a new `CHAT_TOOL_ROUNDS` (6): each round of tool
+    calls costs a request.
+  - Closing the tools no longer sends `tool_choice` none, which the gateway serves by
+    dropping the tool definitions from the prompt: that request lost the whole cache
+    and GLM wrote tool calls as text. The last results say it was the last round and
+    further calls are refused; `tool_choice` none is left for a model that insists.
+  - The last digest and the guide's commit moved from the cached group context to the
+    new turn: every acknowledged digest and guide update used to move the group's
+    whole prefix, several times each morning.
+  - Memory compaction runs beside the group's questions instead of before the next
+    one, once the group has been quiet for `CHAT_COMPACT_IDLE_MINUTES` (30, when the
+    gateway's cache has expired anyway) or at once past 1.25 times the budget.
 - After the first live day of phase C:
   - HTTP basic authentication on every API endpoint but `/healthz`, documentation
     included (`API_USERNAME`, default `admin`, and `API_PASSWORD` in the

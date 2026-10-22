@@ -1,6 +1,7 @@
 # ADR 0015: Chat memory and prompt caching
 
-- Status: Accepted (amended 2026-10-21 and 2026-10-22: tool-output stubbing)
+- Status: Accepted (amended 2026-10-21 and 2026-10-22: tool-output stubbing; 2026-10-22:
+  per-digest fields in the new turn, compaction beside questions)
 - Date: 2026-10-16
 
 ## Context
@@ -85,6 +86,38 @@ least 12 minutes.
   the limit.
 - The digest agents keep per-request stubbing: their runs are short and already hit
   the cache well.
+
+## Amendment (2026-10-22): keep the prefix through digests and compactions
+
+Chat answers must come fast (the user's decision of 2026-10-22, ADR 0013 amendment), so
+the prefix should move as little as possible while a group is talking:
+
+- **Per-digest fields leave the group context.** The last digest and the guide's commit
+  changed the cards with every acknowledged digest and every guide update, which moved
+  the whole group prefix several times each morning, when members ask about the
+  digests. They are now a line of the new turn (`prompt.latest`); the cards change only
+  with a subscription, its status or the guide overview's first paragraph.
+- **Compaction runs beside the questions, once the group is quiet.** Before, it ran
+  after an answer and before the group's next question, which waited for a GLM run (with
+  reasoning, minutes). Now the service starts it as a task of its own, after
+  `CHAT_COMPACT_IDLE_MINUTES` (30: by then the gateway has dropped the cached prefix
+  anyway, see below) without a question, or at once past 1.25 times
+  `CHAT_HISTORY_MAX_TOKENS`; questions asked meanwhile use the memory as it was, whose
+  prefix is cached. A new answer restarts the wait. Compaction follows
+  `CHAT_THINKING_BUDGET`, so it runs without reasoning by default.
+- **Closing the tools keeps the prompt.** Past the tool budget, the next request used to
+  send `tool_choice` none. The gateway serves it by leaving the tool definitions out of
+  the prompt, and they come first: the request missed the whole cache (0 of 27k tokens
+  in the benchmark) and GLM, no longer seeing tools, wrote tool calls as text (2 of 3
+  times, each rejected and rewritten). Now the last results say it was the last round
+  and further calls are refused without running; `tool_choice` none is left for a model
+  that calls them once more. A cap on rounds of calls (`CHAT_TOOL_ROUNDS`, 6) joins the
+  call budget (now 15), since each round costs a request.
+- Measured on the endpoint the same day: a prefix hits from the very next request (the
+  30 s delay of 10-21 is gone), still after 20 minutes and no longer after 30 or 45; about one
+  request in ten misses entirely on a backend without it, with or without Anthropic
+  `metadata.user_id` or session headers, so nothing on the client side improves routing.
+  A cold group prefix (10–15k tokens) costs the first request 5–10 s.
 
 ## Alternatives considered
 

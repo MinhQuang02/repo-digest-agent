@@ -87,6 +87,14 @@ async def ask(chat: ChatService) -> None:
     await chat.wait_idle()
 
 
+async def answered(chat: ChatService) -> None:
+    """Deliver the scripted updates and wait for the answers, not for compactions."""
+    await chat.poll_once(wait=0)
+    async with asyncio.timeout(10):
+        while chat.runners:
+            await asyncio.gather(*list(chat.runners.values()), return_exceptions=True)
+
+
 async def questions(sessions: async_sessionmaker[AsyncSession]) -> list[ChatQuestion]:
     async with sessions() as session:
         return list(await session.scalars(select(ChatQuestion).order_by(ChatQuestion.id)))
@@ -410,7 +418,10 @@ async def test_memory_is_compacted_with_profiles_and_never_mixes_groups(
 ) -> None:
     await follow_sglang(sessions, clock)
     await follow_sglang(sessions, clock, chat_id=OTHER)
-    set_chat_config(chat_runtime, chat_history_max_tokens=1000, chat_history_keep_tokens=200)
+    set_chat_config(
+        chat_runtime, chat_history_max_tokens=1000, chat_history_keep_tokens=200,
+        chat_compact_idle_minutes=0,
+    )  # fmt: skip
     chat_model.answers = ["Trả lời dài. " * 60]
     for number in range(4):
         telegram.mention(GROUP, f"câu {number} về sampler", at=clock())
@@ -427,11 +438,79 @@ async def test_memory_is_compacted_with_profiles_and_never_mixes_groups(
     assert memories[GROUP].covers_message_id > 0
     assert profiles[(GROUP, 501)] == chat_model.profile
     assert profiles[(OTHER, 502)] == ""
+    # Compaction follows the chat's reasoning switch (off by default).
+    thinking = {"type": "enabled", "budget_tokens": 1024}
+    assert chat_model.compaction_settings[0]["anthropic_thinking"] == thinking
     telegram.mention(GROUP, "tiếp nhé", at=clock())
     await ask(chat)
     # Every turn was folded (each is over the kept budget): the summary leads the prompt.
     assert chat_model.histories[-1] == []
     assert f"<memory_summary>\n{chat_model.summary}\n</memory_summary>" in chat_model.prompts[-1]
+
+
+async def test_compaction_never_holds_up_the_groups_next_question(
+    chat: ChatService,
+    chat_runtime: ChatRuntime,
+    telegram: FakeTelegram,
+    clock: Clock,
+    sessions: async_sessionmaker[AsyncSession],
+    chat_model: ScriptedChatModel,
+) -> None:
+    await follow_sglang(sessions, clock)
+    set_chat_config(
+        chat_runtime, chat_history_max_tokens=1000, chat_history_keep_tokens=200,
+        chat_compact_idle_minutes=0,
+    )  # fmt: skip
+    chat_model.answers = ["Trả lời dài. " * 60]
+    gate = chat_model.compaction_gate = asyncio.Event()
+    for number in range(4):
+        telegram.mention(GROUP, f"câu {number} về sampler", at=clock())
+        await answered(chat)
+    await asyncio.sleep(0.5)
+    assert chat_model.requests["compaction"] == 1  # GLM is writing the summary
+
+    telegram.mention(GROUP, "câu tiếp theo", at=clock())
+    await answered(chat)  # not behind the summary
+
+    assert [q.state for q in await questions(sessions)] == [QuestionState.ANSWERED] * 5
+    assert GROUP in chat.compactions  # still writing the summary
+    assert len(chat_model.histories[-1]) == 8  # asked with the memory as it was: 4 turns
+    gate.set()
+    await chat.wait_idle()
+    async with sessions() as session:
+        assert (await session.get(ChatMemory, GROUP)) is not None
+
+
+async def test_compaction_waits_for_the_group_to_go_quiet_unless_far_over_budget(
+    chat: ChatService,
+    chat_runtime: ChatRuntime,
+    telegram: FakeTelegram,
+    clock: Clock,
+    sessions: async_sessionmaker[AsyncSession],
+    chat_model: ScriptedChatModel,
+) -> None:
+    await follow_sglang(sessions, clock)
+    set_chat_config(
+        chat_runtime, chat_history_max_tokens=1000, chat_history_keep_tokens=200,
+        chat_compact_idle_minutes=60,
+    )  # fmt: skip
+    chat_model.answers = ["Trả lời dài. " * 60]
+    for number in range(4):  # a little over the budget after the fourth answer
+        telegram.mention(GROUP, f"câu {number} về sampler", at=clock())
+        await answered(chat)
+    await asyncio.sleep(0.2)
+    waiting = chat.compactions[GROUP]
+    assert not waiting.done()
+    assert chat_model.requests["compaction"] == 0  # the cached prefix holds meanwhile
+
+    telegram.mention(GROUP, "câu 4 về sampler", at=clock())  # now past 1.25 times the budget
+    await answered(chat)
+    await chat.wait_idle()
+
+    assert waiting.cancelled()
+    assert chat_model.requests["compaction"] == 1
+    async with sessions() as session:
+        assert (await session.get(ChatMemory, GROUP)) is not None
 
 
 async def test_a_forget_during_compaction_is_not_undone(

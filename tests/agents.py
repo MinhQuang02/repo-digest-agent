@@ -190,7 +190,10 @@ class ScriptedChatModel:
     compaction request gets ``summary`` and one profile per member it names.
     Knobs: ``hang`` (a silent endpoint), ``down`` (refused requests), ``fail_runs``
     (runs that fail before one succeeds), ``delay`` (seconds per request), ``explore``
-    (call the tools again at every request while ``tool_choice`` allows it).
+    (call the tools again at every request while ``tool_choice`` allows it),
+    ``stops_when_told`` (with ``explore``: answer once a tool result says to),
+    ``compaction_gate`` (compaction requests wait for it). ``compaction_settings``
+    records the model settings of compaction requests.
     """
 
     def __init__(self) -> None:
@@ -208,7 +211,10 @@ class ScriptedChatModel:
         self.delay = 0.0
         self.gate: asyncio.Event | None = None
         self.explore = False
+        self.stops_when_told = False
         self.tool_choices: list[object] = []  # tool_choice of each request after tool results
+        self.compaction_gate: asyncio.Event | None = None
+        self.compaction_settings: list[dict[str, object]] = []
 
     def factory(self) -> Callable[[str], tuple[Model, ModelSettings, str]]:
         return lambda kind: (FunctionModel(stream_function=self.stream), {}, f"scripted {kind}")
@@ -232,6 +238,9 @@ class ScriptedChatModel:
             return
         if "<transcript>" in last:
             self.requests["compaction"] += 1
+            self.compaction_settings.append(dict(info.model_settings or {}))
+            if self.compaction_gate is not None:
+                await self.compaction_gate.wait()
             members = re.findall(r'"member_id": (\d+)', last)
             yield _final(info, {
                 "summary": self.summary,
@@ -261,7 +270,9 @@ class ScriptedChatModel:
             self.results += [str(getattr(p, "content", p)) for p in returned]
             choice = (info.model_settings or {}).get("tool_choice")
             self.tool_choices.append(choice)
-            if self.explore and self.calls and choice != "none":
+            told = any("write your answer now" in str(getattr(p, "content", "")) for p in returned)
+            exploring = self.explore and not (self.stops_when_told and told)
+            if exploring and self.calls and choice != "none":
                 turn = len(self.tool_choices)
                 yield {
                     index: DeltaToolCall(name, json.dumps(args), tool_call_id=f"e{turn}-{index}")

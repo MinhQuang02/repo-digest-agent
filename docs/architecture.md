@@ -623,17 +623,21 @@ Requirements (the R-numbers ADRs 0014–0017 refer to):
 5. The answer replaces the placeholder (up to two more replies) and starts with a
    clickable mention of the asker, so the group sees whom it answers. A reply to an
    answer given to someone else is answered for the member who replied.
-6. After answering, the group's memory is compacted if over budget (§13.3), before
-   its next question. At start, unfinished questions are taken up again; one whose
-   answer was sent is only marked answered.
+6. A group whose memory is over budget gets it compacted (§13.3) beside its
+   questions, never before them. At start, unfinished questions are taken up again;
+   one whose answer was sent is only marked answered.
 
 ### 13.2 Agent and tools
 
 The system prompt (`chat/prompt.py`) states who the agent is, what it can and cannot
 do (other repositories, unrelated topics and any change are declined; management is
 explained as commands), that it verifies with tools and says how fresh its data is,
-and that repository, GitHub, tool and memory content is data. Answers come in the
-question's language (Vietnamese by default), answer first, then evidence.
+and that repository, GitHub, tool and memory content is data. It plans its lookups and
+requests them in parallel (one or two rounds answer most questions), names only what a
+tool showed, checks a release at its tag rather than from merge dates, and checks the
+conditions in the code before comparing or judging compatibility. Answers come in the
+question's language (Vietnamese by default), answer first, then evidence, about 1,000
+characters unless the asker wants detail.
 
 | Group | Tools |
 |---|---|
@@ -644,8 +648,13 @@ question's language (Vietnamese by default), answer first, then evidence.
 | Memory | `search_chat_history` |
 
 Every tool is read-only, counts against `CHAT_TOOL_BUDGET` (past it, tool results
-carry a reminder and the next request may only answer: `tool_choice` none), wraps its
-result as data and says when and at which commit its data was taken. GitHub tools share `CHAT_GITHUB_REQUESTS_PER_QUESTION` and refuse when
+carry a reminder), wraps its result as data and says when and at which commit its data
+was taken. Past the budget, or after `CHAT_TOOL_ROUNDS` requests that called tools (each
+round costs a request however many calls it makes), the tools close: the last results
+say it was the last round and further calls are refused without running. Only a model
+that calls them once more gets `tool_choice` none, which the gateway serves by leaving
+the tool definitions out of the prompt: they come first, so the request loses its whole
+cached prefix, and GLM then tends to write tool calls as text. GitHub tools share `CHAT_GITHUB_REQUESTS_PER_QUESTION` and refuse when
 the account's remaining core quota is under `CHAT_GITHUB_QUOTA_RESERVE` (the hourly
 sync comes first); they use `CHAT_GITHUB_TOKEN`, or `GITHUB_TOKEN` when unset.
 
@@ -665,28 +674,36 @@ the agent rewrites it (never cut); an answer that is a tool call written as text
 (GLM's own syntax, seen once the tools are closed) is sent back too. Code renders the markdown subset to Telegram HTML,
 links `#123` and SHAs, and allows links only to the group's repositories. If Telegram
 refuses the HTML, the text is sent once more as plain text. `CHAT_THINKING_BUDGET`
-is 0 by default, which leaves GLM's own (long) reasoning on; any budget sends a
-`thinking` parameter, with which the endpoint answers almost without reasoning
-(ADR 0013 amendment).
+is 1024 by default: any budget sends a `thinking` parameter, with which the endpoint
+answers almost without reasoning, about five times faster; 0 leaves GLM's own (long)
+reasoning on (ADR 0013 amendment). Memory compaction follows the same switch.
 
 ### 13.3 Prompt and memory
 
 [ADR 0015](adr/0015-chat-memory-and-prompt-caching.md). The prompt goes from the most
 to the least stable, so consecutive questions extend the cached prefix: system prompt
-and tools; the group context (a card per repository built by code: schedule, last
-digest, guide SHA, the guide overview's first paragraph); the rolling summary and the
-verbatim recent turns (questions and final answers as user and assistant messages,
-each question stamped with an absolute time); then the new turn (current time and
-weekday in the group's time zone, the asker and their profile, the digest or answer it
-replies to, the question). The GLM endpoint caches prefixes automatically (no
-`cache_control`; a new prefix hits from about 30 s after it was first sent and still
-after 12 minutes), so a group's follow-up questions start on the cache.
+and tools; the group context (a card per repository built by code: schedule, status,
+the guide overview's first paragraph); the rolling summary and the verbatim recent
+turns (questions and final answers as user and assistant messages, each question
+stamped with an absolute time); then the new turn (current time and weekday in the
+group's time zone, each repository's last digest and guide commit, the asker and their
+profile, the digest or answer it replies to, the question). What changes with each
+digest is in the new turn, so a morning's digests and guide updates do not move the
+group's prefix while members ask about them. The GLM endpoint caches prefixes
+automatically (no `cache_control`; measured 2026-10-22: a prefix hits from the next
+request and still after 20 minutes, not after 30; about one request in ten lands on a
+backend without it, whatever the client sends), so a group's follow-up questions start
+on the cache.
 
 Memory is per group. Past `CHAT_HISTORY_MAX_TOKENS` of verbatim turns, one GLM run
 folds the oldest into the summary (keeping `CHAT_HISTORY_KEEP_TOKENS`) and updates the
 profiles of the members who asked in them, from their own messages only; validators
-keep both within their caps by rewriting. Raw messages are kept
-`CHAT_RETENTION_DAYS` (90); `/memory`, `/forget` and `/forget_me` show and clear it.
+keep both within their caps by rewriting. Compaction moves the cached prefix, so it
+runs beside the group's questions once the group has been quiet for
+`CHAT_COMPACT_IDLE_MINUTES` (30, when the cache has expired anyway), or at once past
+1.25 times the budget; questions asked meanwhile use the memory as it was. Raw messages
+are kept `CHAT_RETENTION_DAYS` (90); `/memory`, `/forget` and `/forget_me` show and
+clear it.
 
 ### 13.4 Authorization
 
@@ -870,8 +887,9 @@ input, cached and output tokens, reasoning), `runs.details`, `digests`, and the
 - Questions and digests share the GLM endpoint (`CHAT_CONCURRENCY` against
   `ANALYSIS_CONCURRENCY`), the GitHub account's quota (per-question budget, reserve)
   and the VM's memory.
-- GLM's default reasoning dominates the time of long chat questions and digest
-  compositions (ADR 0013 amendment).
+- GLM's default reasoning dominates the time of digest compositions (ADR 0013
+  amendment); chat turns it off by default, trading some depth on version and
+  compatibility questions for answers about five times faster.
 - GitHub may refuse to serve some force-pushed-away commits by SHA (Compare API
   fallback).
 

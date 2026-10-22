@@ -15,8 +15,10 @@
    apology instead. While it runs, the placeholder shows the current activity
    (edited at most every few seconds) and a "typing" action keeps going.
 4. The answer replaces the placeholder (up to two more replies for a long one) and
-   starts with a clickable mention of the asker. Then the group's memory is
-   compacted if it is over budget, before the group's next question.
+   starts with a clickable mention of the asker. A group whose memory is over budget
+   gets it compacted beside its questions, never before them: once the group has
+   been quiet for ``CHAT_COMPACT_IDLE_MINUTES``, since compaction moves the cached
+   prompt prefix, or at once past the hard limit.
 5. At start, questions left queued or running are taken up again; one whose answer
    was already sent is only marked answered, so nothing is answered twice.
 """
@@ -86,6 +88,8 @@ class ChatService:
         self.commands: Commands | None = None
         self.queues: dict[int, deque[int]] = {}
         self.runners: dict[int, asyncio.Task[None]] = {}
+        self.compactions: dict[int, asyncio.Task[None]] = {}
+        self._waiting: set[asyncio.Task[None]] = set()  # compactions waiting for quiet
         self.slots = Slots(lambda: runtime.settings.chat_concurrency)
         self.offset: int | None = None
         self.dropped = 0  # updates that did not address the bot (never stored)
@@ -185,9 +189,10 @@ class ChatService:
             log.info("chat.messages_purged", removed=removed, older_than_days=days)
 
     async def wait_idle(self) -> None:
-        """Until every queued question is answered (tests)."""
-        while self.runners:
-            await asyncio.gather(*list(self.runners.values()), return_exceptions=True)
+        """Until every queued question is answered and no compaction waits or runs (tests)."""
+        while self.runners or self.compactions:
+            tasks = [*self.runners.values(), *self.compactions.values()]
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     # Updates
 
@@ -402,14 +407,48 @@ class ChatService:
                     await self._process(chat_id, question_id)
                 except Exception:
                     log.exception("chat.process_failed", chat_id=chat_id, question_id=question_id)
-                try:
-                    await memory.compact(self.runtime, chat_id)
-                except Exception as exc:  # retried after the next answer
-                    log.warning("chat.compaction_failed", chat_id=chat_id, error=str(exc)[:300])
+                self._plan_compaction(chat_id)
         finally:
             self.runners.pop(chat_id, None)
             if not self.queues.get(chat_id):
                 self.queues.pop(chat_id, None)
+
+    # Memory
+
+    def _plan_compaction(self, chat_id: int) -> None:
+        """After each answer: a compaction still waiting for the group to go quiet starts
+        waiting again; one already running is left to finish."""
+        current = self.compactions.get(chat_id)
+        if current is not None:
+            if current not in self._waiting:
+                return
+            current.cancel()
+        task = asyncio.create_task(self._compaction(chat_id))
+        self._waiting.add(task)
+        self.compactions[chat_id] = task
+
+    async def _compaction(self, chat_id: int) -> None:
+        """Compact the group's memory without holding up its questions, which keep the
+        cached prefix of the memory as it was until the new one is stored."""
+        task = asyncio.current_task()
+        assert task is not None  # noqa: S101
+        try:
+            config = self.runtime.settings
+            stored = await memory.load(self.runtime, chat_id, exclude_question=None)
+            if stored.tokens <= config.chat_history_max_tokens:
+                return
+            if stored.tokens <= config.chat_history_max_tokens * memory.HARD_LIMIT:
+                await asyncio.sleep(config.chat_compact_idle_minutes * 60)
+                if chat_id in self.runners:
+                    return  # asked again meanwhile: planned again after that answer
+            self._waiting.discard(task)
+            await memory.compact(self.runtime, chat_id)
+        except Exception as exc:  # retried after the next answer
+            log.warning("chat.compaction_failed", chat_id=chat_id, error=str(exc)[:300])
+        finally:
+            self._waiting.discard(task)
+            if self.compactions.get(chat_id) is task:
+                del self.compactions[chat_id]
 
     # Answering
 
@@ -526,6 +565,7 @@ class ChatService:
             now=runtime.clock(),
             asked_at=question.received_at,
             timezone=timezone,
+            latest=prompt.latest(cards),
             asker=sender,
             profile=await memory.profile_of(runtime, chat_id, asker.id),
             question=question_text,

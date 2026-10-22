@@ -7,9 +7,10 @@ until it passes ``CHAT_HISTORY_MAX_TOKENS``; then one GLM run folds its oldest
 turns into the summary, keeping ``CHAT_HISTORY_KEEP_TOKENS`` of recent turns, and
 updates the profiles of the members whose messages it folded, from their own
 messages only. Compaction happens in large steps, so the prompt prefix stays the
-same for many questions in between. Validators keep the summary and the profiles
-within their caps by asking for a rewrite, never by cutting. Every read and write
-is limited to one chat.
+same for many questions in between; the chat service runs it beside the group's
+questions once the group is quiet (``HARD_LIMIT``: at once past it). Validators keep
+the summary and the profiles within their caps by asking for a rewrite, never by
+cutting. Every read and write is limited to one chat.
 """
 
 import json
@@ -22,6 +23,7 @@ from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
 from sqlalchemy import delete, select
 
 from repo_digest.agent.harness import ResponseLogger, RunDeps, drain
+from repo_digest.chat.agent import with_thinking
 from repo_digest.chat.db import scoped
 from repo_digest.chat.prompt import Turn, estimate_tokens
 from repo_digest.chat.runtime import ChatRuntime
@@ -31,6 +33,9 @@ from repo_digest.storage.models import ChatMember, ChatMemory, ChatMessage
 log = structlog.get_logger(__name__)
 
 ATTEMPTS = 2
+# Past this multiple of CHAT_HISTORY_MAX_TOKENS the memory is compacted without waiting for
+# the group to go quiet; past 1.5 the prompt starts leaving turns out (``prompt_turns``).
+HARD_LIMIT = 1.25
 
 
 @dataclass(frozen=True)
@@ -217,6 +222,7 @@ async def _summarize(
     summary_cap = config.chat_summary_max_tokens * 3  # characters, as estimate_tokens counts
     profile_cap = config.chat_profile_max_tokens * 3
     model, settings, _ = runtime.model_factory()("glm")
+    settings = with_thinking(settings, config.chat_thinking_budget, config.glm_api_format)
     agent = Agent(
         model,
         deps_type=RunDeps,

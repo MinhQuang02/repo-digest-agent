@@ -103,6 +103,7 @@ def test_the_new_turn_carries_the_time_and_the_asker() -> None:
         now=NOW,
         asked_at=NOW - timedelta(seconds=20),
         timezone="Asia/Ho_Chi_Minh",
+        latest="sgl-project/sglang 2026-10-16 08:05 +07 (project guide at commit bbbbbbb)",
         asker="Alice (@alice)",
         profile="Works on the scheduler.",
         question="Hôm nay có bản tin chưa?",
@@ -111,6 +112,7 @@ def test_the_new_turn_carries_the_time_and_the_asker() -> None:
     )
 
     assert "Now: 2026-10-16 19:00 (Friday), Asia/Ho_Chi_Minh (UTC+0700)." in text
+    assert "Last digest delivered: sgl-project/sglang 2026-10-16 08:05 +07" in text
     assert "What you know about them: Works on the scheduler." in text
     assert "replies to this message of yours:\nYour digest: …" in text
     assert text.endswith("[2026-10-16 18:59 +07] Alice (@alice): Hôm nay có bản tin chưa?")
@@ -124,5 +126,19 @@ def test_group_context_lists_only_the_groups_repositories() -> None:
     assert "follows 2 repositories" in text
     assert "sgl-project/sglang" in text
     assert "pallets/flask" in text
-    assert "last digest delivered none yet" in text
     assert "About: (no guide yet)" in text
+
+
+def test_a_delivered_digest_changes_the_new_turn_not_the_cached_prefix() -> None:
+    before = [prompt.RepoCard(SGLANG, "Serving.", None)]
+    after = [prompt.RepoCard(replace(SGLANG, guide_sha="c" * 40), "Serving.", NOW)]
+
+    context = prompt.group_context(SCOPE, before, "Asia/Ho_Chi_Minh")
+
+    assert prompt.group_context(SCOPE, after, "Asia/Ho_Chi_Minh") == context
+    assert prompt.latest(before) == (
+        "sgl-project/sglang none yet (project guide at commit bbbbbbb)"
+    )
+    assert prompt.latest(after) == (
+        "sgl-project/sglang 2026-10-16 19:00 +07 (project guide at commit ccccccc)"
+    )

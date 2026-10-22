@@ -6,8 +6,12 @@
   once: stubbing one output per request would change the prompt in the middle and
   lose the provider's cache for everything after it at every request.
 - The tools are read-only and bound to the group's scope (``chat.tools``). Past
-  ``CHAT_TOOL_BUDGET`` the next request may only answer (``tool_choice`` none): the
-  reminder alone let GLM explore for minutes more.
+  ``CHAT_TOOL_BUDGET`` calls or ``CHAT_TOOL_ROUNDS`` rounds of calls (each round costs a
+  request, a few seconds, however many calls it makes) the tools are closed: the last
+  results say so and further calls are refused without running. Only a model that
+  calls them again anyway gets ``tool_choice`` none: the gateway then leaves the tool
+  definitions out of the prompt, which loses its whole cached prefix (they come first)
+  and makes GLM write tool calls as text.
 - The answer is checked before it is accepted: not empty, not a tool call written
   as text (GLM's own syntax, seen once the tools are closed), no HTML, not cut off,
   within ``CHAT_MAX_ANSWER_CHARS`` unless the asker wants detail, and always within
@@ -27,7 +31,7 @@ from typing import Any
 import structlog
 from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
 from pydantic_ai.capabilities import AbstractCapability, ProcessHistory
-from pydantic_ai.messages import ModelMessage, PartStartEvent, TextPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, PartStartEvent, TextPart, ToolCallPart
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.settings import ModelSettings
 
@@ -94,7 +98,7 @@ async def answer(
     """The validated answer; raises ``ModelDownError`` for a dead model."""
     config = runtime.settings
     model, settings, label = runtime.model_factory()("glm")
-    settings = _with_thinking(settings, config.chat_thinking_budget, config.glm_api_format)
+    settings = with_thinking(settings, config.chat_thinking_budget, config.glm_api_format)
     deps = ChatDeps(
         sandbox=runtime.sandbox,
         workspace="",
@@ -141,7 +145,7 @@ async def answer(
     loop = asyncio.get_running_loop()
     last_error: Exception | None = None
     for attempt in range(1, RUNS + 1):
-        deps.tools_used, deps.trim_at = 0, 0
+        deps.tools_used, deps.trim_at, deps.rounds, deps.closed = 0, 0, 0, False
         try:
             result = await agent.run(
                 question.prompt,
@@ -195,21 +199,40 @@ def trim_when_large(ctx: RunContext[ChatDeps], messages: list[ModelMessage]) -> 
 
 @dataclass
 class AnswerPastBudget(AbstractCapability[ChatDeps]):
-    """Past the tool budget, the next request may only answer.
+    """Past the tool budget or the rounds of tool calls, the tools are closed.
 
-    The tools stay declared (``tool_choice`` none), so the prompt prefix and its cache
-    hold."""
+    The request stays as it is, so its prefix and the cache hold; the tools refuse
+    (``chat.tools.common``). A model that calls them once more gets ``tool_choice`` none.
+    """
 
     async def before_model_request(
         self, ctx: RunContext[ChatDeps], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         deps = ctx.deps
-        if deps.tool_budget and deps.tools_used > deps.tool_budget:
-            log.info("chat.tools_closed", agent=deps.label, tools_used=deps.tools_used)
-            settings: dict[str, Any] = dict(request_context.model_settings or {})
-            settings["tool_choice"] = "none"
-            request_context = dataclasses.replace(request_context, model_settings=settings)  # type: ignore[arg-type]
-        return request_context
+        if not deps.past_limits():
+            return request_context
+        if not deps.closed:
+            deps.closed = True
+            log.info(
+                "chat.tools_closed", agent=deps.label, tools_used=deps.tools_used,
+                rounds=deps.rounds,
+            )  # fmt: skip
+            return request_context
+        log.info("chat.tools_forced_off", agent=deps.label, rounds=deps.rounds)
+        settings: dict[str, Any] = dict(request_context.model_settings or {})
+        settings["tool_choice"] = "none"
+        return dataclasses.replace(request_context, model_settings=settings)  # type: ignore[arg-type]
+
+    async def after_model_request(
+        self,
+        ctx: RunContext[ChatDeps],
+        *,
+        request_context: ModelRequestContext,
+        response: ModelResponse,
+    ) -> ModelResponse:
+        if any(isinstance(part, ToolCallPart) for part in response.parts):
+            ctx.deps.rounds += 1
+        return response
 
 
 def answer_problems(
@@ -253,8 +276,9 @@ async def _progress(ctx: RunContext[ChatDeps], events: AsyncIterable[Any]) -> No
             ctx.deps.activity(messages.ACTIVITY_WRITING)
 
 
-def _with_thinking(settings: ModelSettings, budget: int, api_format: str) -> ModelSettings:
-    """Bounded reasoning per request when ``CHAT_THINKING_BUDGET`` is set (ADR 0013)."""
+def with_thinking(settings: ModelSettings, budget: int, api_format: str) -> ModelSettings:
+    """A ``thinking`` parameter when ``CHAT_THINKING_BUDGET`` is set: GLM then answers almost
+    without reasoning (ADR 0013 amendment)."""
     if budget <= 0 or api_format != "anthropic":
         return settings
     merged: dict[str, Any] = dict(settings)

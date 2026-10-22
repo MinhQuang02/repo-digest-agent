@@ -331,7 +331,7 @@ async def chat(chat_runtime: ChatRuntime) -> AsyncIterator[ChatService]:
     service = ChatService(chat_runtime)
     await service.start()
     yield service
-    for task in list(service.runners.values()):
+    for task in [*service.runners.values(), *service.compactions.values()]:
         task.cancel()
 
 

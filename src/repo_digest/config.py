@@ -187,12 +187,18 @@ class ChatConfig(LlmConfig, ApiCredentials):
     chat_max_queued_per_chat: int = Field(default=20, ge=0)
     # Older questions (after an outage) get an apology instead of an answer.
     chat_stale_question_minutes: float = Field(default=30.0, gt=0)
-    chat_tool_budget: int = Field(default=25, ge=1)
+    chat_tool_budget: int = Field(default=15, ge=1)
+    # Rounds of tool calls (model requests that call tools) after which the tools close.
+    chat_tool_rounds: int = Field(default=6, ge=1)
     chat_github_requests_per_question: int = Field(default=30, ge=0)
     # Below this many core requests left this hour, live GitHub tools refuse.
     chat_github_quota_reserve: int = Field(default=1000, ge=0)
     chat_history_max_tokens: int = Field(default=16_000, ge=1000)
     chat_history_keep_tokens: int = Field(default=6000, ge=0)
+    # Past the history budget, the memory is compacted once the group has been quiet this
+    # long (or at once past 1.25 times the budget), beside its questions, never before
+    # them: compaction moves the cached prefix, and the gateway keeps one 20-30 minutes.
+    chat_compact_idle_minutes: float = Field(default=30.0, ge=0)
     chat_summary_max_tokens: int = Field(default=2000, ge=200)
     chat_profile_max_tokens: int = Field(default=300, ge=50)
     chat_max_answer_chars: int = Field(default=3500, ge=500)
@@ -200,9 +206,10 @@ class ChatConfig(LlmConfig, ApiCredentials):
     # tokens), all at once, so the prompt stays on the provider's cache; 0 stubs them
     # at every request as the digest agents do (ADR 0015 amendment).
     chat_trim_above_tokens: int = Field(default=60_000, ge=0)
-    # 0 leaves GLM's own reasoning on (long); a budget sends `thinking`, which the endpoint
-    # treats as almost no reasoning whatever its size (Anthropic format, ADR 0013 amendment).
-    chat_thinking_budget: int = Field(default=0, ge=0)
+    # A budget sends `thinking`, which the endpoint treats as almost no reasoning whatever
+    # its size: answers about five times faster, a little less thorough. 0 leaves GLM's own
+    # long reasoning on (Anthropic format, ADR 0013 amendment). Memory compaction follows it.
+    chat_thinking_budget: int = Field(default=1024, ge=0)
     chat_default_cron: str = "0 8 * * *"
     chat_default_timezone: str = "Asia/Ho_Chi_Minh"
     chat_retention_days: int = Field(default=90, ge=1)

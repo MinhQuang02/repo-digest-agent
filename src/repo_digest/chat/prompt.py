@@ -5,13 +5,16 @@ cached prefix:
 
 1. The system prompt and the tool definitions: the same for every group.
 2. The group context: one card per repository, built by code; it changes only
-   when a subscription or a digest changes. Full guides are fetched with tools.
+   when a subscription or a guide's overview changes. Full guides are fetched with
+   tools.
 3. The memory: the rolling summary, then the verbatim recent turns (questions and
    final answers only), each stamped with an absolute time.
-4. The new turn: the current time, the asker and their profile, what the question
-   replies to, then the question.
+4. The new turn: the current time, the last digests and the guides' commits, the
+   asker and their profile, what the question replies to, then the question.
 
-Anything that changes per question (the time, the asker) comes after the history.
+Anything that changes per question or with each digest (the time, the asker, the
+last digest) comes after the history: a digest delivered in the morning would
+otherwise move every group's prefix while members ask about it.
 """
 
 from collections.abc import Sequence
@@ -66,10 +69,21 @@ How you work:
 - Prefer local data (digests, the code snapshot, git history); use the GitHub
   tools for what is newer than the snapshot or not in git (issues, open pull
   requests, discussions, CI).
-- Request several independent tool calls in the same turn.
-- Say how fresh your data is when it matters (snapshot commit and sync time).
-- Keep exploration short and answer as soon as the evidence is enough. If you
-  cannot find something, say so; never guess.
+- Plan your lookups first, then request all the independent tool calls in the
+  same turn (several searches, files or lists at once). One or two rounds of
+  tools answer most questions; answer as soon as the evidence is enough.
+- Name a file, class, model or version only after a tool showed it to you; when
+  similar names exist (model families, variants), check each one you name.
+- Releases: a merge date does not tell which release contains a change (releases
+  are often cut from release branches). Check the release itself (github_file
+  with ref set to its tag, or its release notes) before naming a version; for a
+  feature, name the first release where it can be used (its flag or API).
+- Comparisons, compatibility, "should we use X": check the conditions in the code
+  (flags, asserts, supported modes) for each case before concluding, and say what
+  you could not verify.
+- Say how fresh your data is when it matters (snapshot commit and sync time), in
+  one short line.
+- If you cannot find something, say so; never guess.
 
 How you answer:
 - In the language of the question (Vietnamese by default), keeping English
@@ -78,7 +92,9 @@ How you answer:
   (7-character SHAs). Short paragraphs or bullets; code blocks for code. Use only
   this markdown: **bold**, *italic*, `code`, ``` code blocks, "- " bullets,
   [label](url) links. No HTML, no tables.
-- Concise: a few short paragraphs unless the asker wants detail.
+- Short: about 1,000 characters (the answer in a sentence or two, then a few
+  bullets), up to about 3,000 only when the asker wants detail or a full list. No
+  introduction, no account of what you looked up, no closing offer.
 - The asker's name is added in front of your answer: do not greet or repeat it.
   Adapt to what you know about them.
 
@@ -107,7 +123,7 @@ class RepoCard:
 
 
 def group_context(scope: ChatScope, cards: Sequence[RepoCard], timezone: str) -> str:
-    """The group's repositories, built by code (stable between digests)."""
+    """The group's repositories, built by code (stable across digests: see ``latest``)."""
     lines = [
         "<group_context>",
         f"This group (Telegram chat {scope.chat_id}) follows {len(cards)} "
@@ -115,16 +131,24 @@ def group_context(scope: ChatScope, cards: Sequence[RepoCard], timezone: str) ->
     ]
     for number, card in enumerate(cards, start=1):
         repo = card.repo
-        last = local_stamp(card.last_digest, repo.timezone) if card.last_digest else "none yet"
         lines += [
             f"{number}. {repo.full_name} ({repo.url}), default branch {repo.default_branch}, "
             f"subscription {repo.subscription_id}, status {repo.status}",
-            f"   Digest schedule: cron `{repo.cron}` in {repo.timezone}; last digest delivered "
-            f"{last}; project guide at commit {short(repo.guide_sha, 7)}",
+            f"   Digest schedule: cron `{repo.cron}` in {repo.timezone}",
             f"   About: {clip(card.about, 600) if card.about else '(no guide yet)'}",
         ]
     lines.append("</group_context>")
     return "\n".join(lines)
+
+
+def latest(cards: Sequence[RepoCard]) -> str:
+    """What changes with each digest, for the new turn rather than the cached prefix."""
+    return "; ".join(
+        f"{card.repo.full_name} "
+        + (local_stamp(card.last_digest, card.repo.timezone) if card.last_digest else "none yet")
+        + f" (project guide at commit {short(card.repo.guide_sha, 7)})"
+        for card in cards
+    )
 
 
 def memory_head(context: str, summary: str) -> str:
@@ -159,6 +183,7 @@ def new_turn(
     now: datetime,
     asked_at: datetime,
     timezone: str,
+    latest: str,
     asker: str,
     profile: str,
     question: str,
@@ -170,6 +195,7 @@ def new_turn(
     lines = [
         "<turn>",
         f"Now: {local:%Y-%m-%d %H:%M} ({local:%A}), {timezone} (UTC{local:%z}).",
+        f"Last digest delivered: {latest}.",
         f"Asker: {asker}. What you know about them: {profile or 'nothing yet'}.",
     ]
     if replied:

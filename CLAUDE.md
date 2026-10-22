@@ -50,8 +50,8 @@ module's job and rules; read them before changing a module.
 | Settings and their defaults | `config.py` (`WorkerConfig`; values live in the `configuration` table) |
 | Database schema | `storage/models.py`, plus a new Alembic revision in `storage/migrations/versions/` (chat tables: RLS policies and grants in the revision too) |
 | Chat: polling, intake, queues, answers | `chat/service.py`; which messages count `chat/updates.py` |
-| Chat: prompt, memory, agent run | `chat/prompt.py`, `chat/memory.py`, `chat/agent.py` (answer checks, retries) |
-| Chat: run limits and cost | `chat/agent.py` (`AnswerPastBudget` past `CHAT_TOOL_BUDGET`, `trim_when_large`, `_with_thinking`); planning cap `agent/harness.py` (`_productive`) |
+| Chat: prompt, memory, agent run | `chat/prompt.py`, `chat/memory.py`, `chat/agent.py` (answer checks, retries); when compaction runs `service._compaction` |
+| Chat: run limits and cost | `chat/agent.py` (`AnswerPastBudget` past `CHAT_TOOL_BUDGET` or `CHAT_TOOL_ROUNDS`, `trim_when_large`, `with_thinking`); planning cap `agent/harness.py` (`_productive`) |
 | Chat: tools, scope, rendering | `chat/tools/` (`common.run_tool` is the gate), `chat/scope.py`, `chat/render.py` |
 | Chat: commands, texts | `chat/commands.py` (writes via the API), `chat/messages.py` |
 | Live snapshots (worker side) | `jobs/live.py`, `worker._sweep` |
@@ -122,8 +122,10 @@ make vm-config KEY=NAME # set a configuration value on the VM (value read withou
   update with `update_guide()` (`test_digest.py`).
 - `tests/agents.py` `ScriptedChatModel`: scripted tool calls (`calls`, all in the
   first request) then answers; knobs `hang`, `down`, `fail_runs`, `delay`, `gate`,
-  `explore` (call the tools again at every request while `tool_choice` allows);
-  `results`, `prompts`, `histories`, `tool_choices` record what the agent saw.
+  `explore` (call the tools again at every request while `tool_choice` allows),
+  `compaction_gate`; `results`, `prompts`, `histories`, `tool_choices`,
+  `compaction_settings` record what the agent saw. `ChatService.wait_idle()` also
+  waits for memory compactions (`answered()` in `test_chat_service.py` does not).
   `tests/integration/faketelegram.py` `FakeTelegram`: scripted updates (`mention`, `command`, `added`, replies), recorded sends and
   edits (and `calls` in order), member statuses, `forbidden` sends, a slow
   `action_latency`.
@@ -174,9 +176,12 @@ make vm-config KEY=NAME # set a configuration value on the VM (value read withou
 - Style: ruff (line length 100), mypy strict, comments only where the code does
   not explain itself; `# fmt: skip` only on whole statements.
 - GLM 5.3 quirks: without a `thinking` parameter it reasons before answering, at
-  length on hard steps (most of the time of long chat questions and digest
-  compositions); any `thinking` parameter, whatever its budget, gives almost no
-  reasoning (ADR 0013 amendment). Occasional runaway reasoning (handled by the
-  harness), 34–87 tokens/s, mid-stream disconnects (handled by retries), automatic
-  prefix caching only (`cache_control` is rejected). Put text limits in validators,
-  not in the output schema: a schema rejection makes GLM cut its text mid-sentence.
+  length on hard steps (most of the time of digest compositions); any `thinking`
+  parameter, whatever its budget, gives almost no reasoning (ADR 0013 amendment): the
+  chat sends one by default (`CHAT_THINKING_BUDGET`), since its answers must be fast.
+  Occasional runaway reasoning (handled by the harness), 34–87 tokens/s, mid-stream
+  disconnects (handled by retries), automatic prefix caching only (`cache_control` is
+  rejected; tool definitions come first in the prompt, and `tool_choice: none` drops
+  them, so that request misses the whole cache and GLM writes tool calls as text). Put
+  text limits in validators, not in the output schema: a schema rejection makes GLM cut
+  its text mid-sentence.

@@ -1,6 +1,7 @@
 # ADR 0013: GLM 5.3 through the Anthropic format
 
-- Status: Accepted (amended 2026-10-22: reasoning is on by default)
+- Status: Accepted (amended 2026-10-22: reasoning is on by default; chat answers
+  without it)
 - Date: 2026-10-16
 
 ## Context
@@ -82,6 +83,48 @@ and the group's memory as it was when the question was asked:
   P4 + C evaluation.
 - The digest agents keep the default: quality comes first and their time is not
   interactive (ADR 0007 amendment).
+
+## Amendment (2026-10-22, later): the chat answers without reasoning
+
+The user decided: questions in the groups must be answered fast, a little less depth is
+acceptable; digests keep quality first. `CHAT_THINKING_BUDGET` now defaults to 1024
+(reasoning almost off), memory compaction follows it, and the prompt and limits take
+over part of what reasoning brought (ADR 0015 amendment of the same day: planned
+parallel lookups, answers of about 1,000 characters, names only from tool results,
+releases checked at their tag, conditions checked in the code before a comparison;
+`CHAT_TOOL_ROUNDS` 6, `CHAT_TOOL_BUDGET` 15; closing the tools without `tool_choice`
+none).
+
+Benchmark on the VM: 16 real questions of every kind (off-topic, schedule and status,
+what is new, a pull request in detail, code reading, which release has a feature, a
+comparison, "should we use X", history search, open issues of every repository, model
+support, memory), asked again with the real tools and the group's memory as it was,
+two runs each (one with reasoning, which is slow):
+
+| | Reasoning on (before) | Off, previous prompt | Off, new prompt and limits |
+|---|---|---|---|
+| Seconds per question: median / mean / p90 / max | 123 / 155 / 234 / 600 (a timeout) | 31 / 30 / 53 / 66 | 21.5 / 25.5 / 42 / 61 |
+| Same time window, side by side (gateway slower) | | 28 / 39 / 71 / 117 | 24 / 37 / 61 / 141 |
+| Requests / tool calls per question | 3.8 / 7.3 | 2.8 / 3.2 | 3.1 / 3.5 |
+| Output tokens / reasoning characters per question | 4,730 / 12.8k | 780 / 490 | 725 / 400 |
+| Cached input tokens | 76 % | 80 % | 82–86 % |
+| Answer length, median characters | 2,230 | 1,750 | 1,550 |
+
+- The answer request is most of the time once reasoning is off (median 14–16 s of 22–24 s):
+  its length is what remains to cut. Tool rounds take 2–4 s each. The worst cases of
+  every configuration are gateway stalls (40–75 s for a few hundred tokens).
+- Answers: code-checked questions are as good as before (both runs found the explicit
+  incompatibility of KV sharding with HiCache; model-support answers agree between runs,
+  where the previous prompt without reasoning contradicted itself). Releases stay the
+  weakest kind: with the previous prompt every run inferred the release from merge
+  dates; with the new rule (check at the tag, name the first release where the feature
+  can be used) 4 of 4 runs checked the tags and 2 named the right release, one the right
+  tag but an earlier release in its first line, one ran out of tool rounds and said it
+  could not tell. Such questions take about a minute (7 requests). With reasoning,
+  comparisons went deeper.
+- Compaction of a real group (12 turns): 147–329 s with reasoning, 38–42 s without.
+- The gateway also lists `z-ai/glm-5.2` and `z-ai/glm-5.3-flash-thirdparty`: both reason
+  whatever the `thinking` parameter and are slower; the second is a third-party backend.
 
 ## Alternatives considered
 

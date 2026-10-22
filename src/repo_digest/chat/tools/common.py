@@ -5,7 +5,8 @@ question's tool budget, reports the activity for the progress message, resolves
 the repository argument inside the group's scope (anything else gets a plain
 "this group does not follow it" answer, never data), and wraps the result as
 data. Failures of git, GitHub or the sandbox become short notes the model can
-work around; a bad argument becomes a retry prompt.
+work around; a bad argument becomes a retry prompt. Once the question's tools are
+closed (``ChatDeps.closed``), calls are refused without running.
 """
 
 from collections.abc import Awaitable, Callable
@@ -25,6 +26,11 @@ from repo_digest.sandbox.client import SandboxUnavailableError, ToolError
 log = structlog.get_logger(__name__)
 
 MAX_RESULT = 30_000  # characters of one tool result
+LAST_ROUND = "\n[That was your last round of tool calls: write your answer now.]"
+CLOSED = (
+    "[The tools are closed for this question: write your answer now from what they "
+    "returned, and say what you could not check.]"
+)
 
 
 class Refusal(Exception):  # noqa: N818 - a refusal, not an error
@@ -38,6 +44,8 @@ async def run_tool(
     body: Callable[[RepoScope], Awaitable[str]],
 ) -> str:
     deps = ctx.deps
+    if deps.closed:
+        return CLOSED
     spend(deps)
     deps.activity(activity)
     try:
@@ -53,6 +61,8 @@ async def run_group_tool(
 ) -> str:
     """A tool about the whole group rather than one repository."""
     deps = ctx.deps
+    if deps.closed:
+        return CLOSED
     spend(deps)
     deps.activity(activity)
     return await guarded(deps, body)
@@ -62,19 +72,27 @@ async def guarded(deps: ChatDeps, body: Callable[[], Awaitable[str]]) -> str:
     try:
         text = await body()
     except Refusal as exc:
-        return f"[{exc}]" + budget_note(deps)
+        return f"[{exc}]" + note(deps)
     except ToolError as exc:
         raise ModelRetry(str(exc)) from None
     except NotFoundError as exc:
-        return f"[not found on GitHub: {exc}]" + budget_note(deps)
+        return f"[not found on GitHub: {exc}]" + note(deps)
     except (GitError, GitHubError, SandboxUnavailableError, TimeoutError) as exc:
-        return f"[unavailable: {type(exc).__name__}: {str(exc)[:300]}]" + budget_note(deps)
+        return f"[unavailable: {type(exc).__name__}: {str(exc)[:300]}]" + note(deps)
     except Exception as exc:  # one broken tool must not end the whole answer
         log.exception("chat.tool_failed", agent=deps.label)
-        return f"[the tool failed ({type(exc).__name__}); try another way]" + budget_note(deps)
+        return f"[the tool failed ({type(exc).__name__}); try another way]" + note(deps)
     if len(text) > MAX_RESULT:
         text = text[:MAX_RESULT] + f"\n[truncated: {len(text) - MAX_RESULT} more characters]"
-    return wrap_data(text) + budget_note(deps)
+    return wrap_data(text) + note(deps)
+
+
+def note(deps: ChatDeps) -> str:
+    """The budget reminder, and in the last round of tool calls the note that says so."""
+    text = budget_note(deps)
+    if deps.rounds >= deps.runtime.settings.chat_tool_rounds:
+        text += LAST_ROUND
+    return text
 
 
 def when(at: datetime | None, timezone: str, now: datetime) -> str:

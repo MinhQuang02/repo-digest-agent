@@ -25,6 +25,13 @@ class ChatDeps(CodeDeps):
     detailed: bool = False  # the question asks for detail: a longer answer is fine
     length_retries: int = 0
     trim_at: int = 0  # history characters past which old tool outputs are stubbed again
+    rounds: int = 0  # responses of this run that called tools
+    closed: bool = False  # past the limits: the tools refuse
+
+    def past_limits(self) -> bool:
+        """Past ``CHAT_TOOL_BUDGET`` calls or ``CHAT_TOOL_ROUNDS`` rounds of calls."""
+        over_budget = bool(self.tool_budget and self.tools_used > self.tool_budget)
+        return over_budget or self.rounds >= self.runtime.settings.chat_tool_rounds
 
     @asynccontextmanager
     async def db(self) -> AsyncIterator[AsyncSession]:
