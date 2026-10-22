@@ -24,6 +24,7 @@ class ChatDeps(CodeDeps):
     activity: Callable[[str], None] = lambda _: None
     detailed: bool = False  # the question asks for detail: a longer answer is fine
     length_retries: int = 0
+    trim_at: int = 0  # history characters past which old tool outputs are stubbed again
 
     @asynccontextmanager
     async def db(self) -> AsyncIterator[AsyncSession]:

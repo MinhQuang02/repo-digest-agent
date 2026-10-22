@@ -189,7 +189,8 @@ class ScriptedChatModel:
     ``answers`` (the last one repeats). Tool results are kept in ``results``. A
     compaction request gets ``summary`` and one profile per member it names.
     Knobs: ``hang`` (a silent endpoint), ``down`` (refused requests), ``fail_runs``
-    (runs that fail before one succeeds), ``delay`` (seconds per request).
+    (runs that fail before one succeeds), ``delay`` (seconds per request), ``explore``
+    (call the tools again at every request while ``tool_choice`` allows it).
     """
 
     def __init__(self) -> None:
@@ -206,6 +207,8 @@ class ScriptedChatModel:
         self.fail_runs = 0
         self.delay = 0.0
         self.gate: asyncio.Event | None = None
+        self.explore = False
+        self.tool_choices: list[object] = []  # tool_choice of each request after tool results
 
     def factory(self) -> Callable[[str], tuple[Model, ModelSettings, str]]:
         return lambda kind: (FunctionModel(stream_function=self.stream), {}, f"scripted {kind}")
@@ -256,6 +259,15 @@ class ScriptedChatModel:
                 return
         else:
             self.results += [str(getattr(p, "content", p)) for p in returned]
+            choice = (info.model_settings or {}).get("tool_choice")
+            self.tool_choices.append(choice)
+            if self.explore and self.calls and choice != "none":
+                turn = len(self.tool_choices)
+                yield {
+                    index: DeltaToolCall(name, json.dumps(args), tool_call_id=f"e{turn}-{index}")
+                    for index, (name, args) in enumerate(self.calls)
+                }
+                return
         self.requests["answer"] += 1
         answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
         yield answer

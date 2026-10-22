@@ -5,7 +5,9 @@
   only once the question's history passes ``CHAT_TRIM_ABOVE_TOKENS``, then all at
   once: stubbing one output per request would change the prompt in the middle and
   lose the provider's cache for everything after it at every request.
-- The tools are read-only and bound to the group's scope (``chat.tools``).
+- The tools are read-only and bound to the group's scope (``chat.tools``). Past
+  ``CHAT_TOOL_BUDGET`` the next request may only answer (``tool_choice`` none): the
+  reminder alone let GLM explore for minutes more.
 - The answer is checked before it is accepted: not empty, no HTML, not cut off,
   within ``CHAT_MAX_ANSWER_CHARS`` unless the asker wants detail, and always within
   three Telegram messages. A failing answer is sent back to be rewritten, never cut.
@@ -15,6 +17,7 @@
 """
 
 import asyncio
+import dataclasses
 import re
 from collections.abc import AsyncIterable, Callable
 from dataclasses import dataclass
@@ -22,8 +25,9 @@ from typing import Any
 
 import structlog
 from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
-from pydantic_ai.capabilities import ProcessHistory
+from pydantic_ai.capabilities import AbstractCapability, ProcessHistory
 from pydantic_ai.messages import ModelMessage, PartStartEvent, TextPart
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.settings import ModelSettings
 
 from repo_digest.agent.harness import ResponseLogger, history_chars, trim_old_tool_results
@@ -112,6 +116,7 @@ async def answer(
         capabilities=[
             ProcessHistory(trim_when_large),
             ResponseLogger(planning_max_tokens=config.agent_planning_max_tokens),
+            AnswerPastBudget(),
         ],
     )
 
@@ -134,7 +139,7 @@ async def answer(
     loop = asyncio.get_running_loop()
     last_error: Exception | None = None
     for attempt in range(1, RUNS + 1):
-        deps.tools_used = 0
+        deps.tools_used, deps.trim_at = 0, 0
         try:
             result = await agent.run(
                 question.prompt,
@@ -175,12 +180,34 @@ async def answer(
 
 def trim_when_large(ctx: RunContext[ChatDeps], messages: list[ModelMessage]) -> list[ModelMessage]:
     """Stub the old tool outputs only past the size limit, and then every one of them:
-    the cache breaks once instead of at every request. The stubbed history is kept by
-    the run, so the size falls back under the limit."""
+    the cache breaks once instead of at every request. The run keeps the stubbed
+    history; reasoning is never stubbed and can keep it over the limit, so the next
+    stubbing waits until the history has grown by a third of the limit again."""
     limit = ctx.deps.runtime.settings.chat_trim_above_tokens * 3  # characters, as estimated
-    if history_chars(messages) <= limit:
+    if history_chars(messages) <= max(limit, ctx.deps.trim_at):
         return messages
-    return trim_old_tool_results(ctx, messages)
+    trimmed = trim_old_tool_results(ctx, messages)
+    ctx.deps.trim_at = history_chars(trimmed) + limit // 3
+    return trimmed
+
+
+@dataclass
+class AnswerPastBudget(AbstractCapability[ChatDeps]):
+    """Past the tool budget, the next request may only answer.
+
+    The tools stay declared (``tool_choice`` none), so the prompt prefix and its cache
+    hold."""
+
+    async def before_model_request(
+        self, ctx: RunContext[ChatDeps], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        deps = ctx.deps
+        if deps.tool_budget and deps.tools_used > deps.tool_budget:
+            log.info("chat.tools_closed", agent=deps.label, tools_used=deps.tools_used)
+            settings: dict[str, Any] = dict(request_context.model_settings or {})
+            settings["tool_choice"] = "none"
+            request_context = dataclasses.replace(request_context, model_settings=settings)  # type: ignore[arg-type]
+        return request_context
 
 
 def answer_problems(

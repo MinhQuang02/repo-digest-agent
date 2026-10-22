@@ -368,3 +368,25 @@ async def test_a_question_waits_for_nothing_when_no_snapshot_exists(
         states = list(await session.scalars(select(Digest.id)))
     assert states == []
     assert chat_model.requests["answer"] == 1
+
+
+async def test_past_the_tool_budget_the_next_request_may_only_answer(
+    services: Services,
+    github: FakeGitHub,
+    telegram: FakeTelegram,
+    chat: ChatService,
+    chat_runtime: ChatRuntime,
+    chat_model: ScriptedChatModel,
+    clock: Clock,
+) -> None:
+    await followed(services, github)
+    set_chat_config(chat_runtime, chat_tool_budget=3)
+    chat_model.calls = [("git_log", {}), ("list_dir", {})]
+    chat_model.explore = True  # keeps calling tools while it may
+
+    await run_question(chat, telegram, clock)
+
+    # 2 tools, then 4 (past the budget of 3): the next request may only answer.
+    assert chat_model.tool_choices == [None, "none"]
+    assert any("exploration calls" in r for r in chat_model.results)  # the reminder came
+    assert "Đây là câu trả lời ngắn." in telegram.edits[-1]["text"]

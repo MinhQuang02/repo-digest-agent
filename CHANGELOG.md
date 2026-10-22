@@ -50,6 +50,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the run's first useful response. Before, a question's first request could reason
   for minutes (10.8k tokens, 6 minutes, then a timeout). With `CHAT_THINKING_BUDGET`
   set, the cap leaves room for the thinking budget.
+- Chat agent, after a slow live question (9.5 minutes):
+  - Past `CHAT_TOOL_BUDGET`, the next request may only answer (`tool_choice` none);
+    the reminder alone let GLM explore two more rounds (about 3 minutes).
+  - When reasoning keeps the history over `CHAT_TRIM_ABOVE_TOKENS` after a stubbing,
+    the next stubbing waits until the history has grown by a third of the limit;
+    before, it stubbed again at every request and lost the cache (ADR 0015).
 - After the first live day of phase C:
   - HTTP basic authentication on every API endpoint but `/healthz`, documentation
     included (`API_USERNAME`, default `admin`, and `API_PASSWORD` in the

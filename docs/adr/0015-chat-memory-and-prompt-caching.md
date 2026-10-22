@@ -1,6 +1,6 @@
 # ADR 0015: Chat memory and prompt caching
 
-- Status: Accepted (amended 2026-10-21: tool-output stubbing)
+- Status: Accepted (amended 2026-10-21 and 2026-10-22: tool-output stubbing)
 - Date: 2026-10-16
 
 ## Context
@@ -78,6 +78,11 @@ least 12 minutes.
   `CHAT_TRIM_ABOVE_TOKENS` (estimated tokens, 60k by default), and then all of them
   at once; the run keeps the stubbed history, so the size falls back under the limit
   and the prefix holds again. `0` restores per-request stubbing.
+- 2026-10-22: GLM's reasoning stays in the history and is never stubbed, so a long
+  question can stay over the limit after the stubbing; it then stubbed again at every
+  request (cache hits fell to 20 % on the last two requests of a 9-minute question).
+  After a stubbing, the next one now waits until the history has grown by a third of
+  the limit.
 - The digest agents keep per-request stubbing: their runs are short and already hit
   the cache well.
 

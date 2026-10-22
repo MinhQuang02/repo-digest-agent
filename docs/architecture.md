@@ -614,8 +614,8 @@ question's language (Vietnamese by default), answer first, then evidence.
 | GitHub live | `github_search`, `github_issue`, `github_pull`, `github_list`, `github_file`, `github_commits` |
 | Memory | `search_chat_history` |
 
-Every tool is read-only, counts against `CHAT_TOOL_BUDGET` (reminders past it,
-refusals at twice it), wraps its result as data and says when and at which commit its
+Every tool is read-only, counts against `CHAT_TOOL_BUDGET` (past it, tool results
+carry a reminder and the next request may only answer: `tool_choice` none), wraps its result as data and says when and at which commit its
 data was taken. GitHub tools share `CHAT_GITHUB_REQUESTS_PER_QUESTION` and refuse when
 the account's remaining core quota is under `CHAT_GITHUB_QUOTA_RESERVE` (the hourly
 sync comes first); they use `CHAT_GITHUB_TOKEN`, or `GITHUB_TOKEN` when unset.
@@ -627,7 +627,8 @@ period ([ADR 0017](adr/0017-live-snapshots-for-the-chat-agent.md)).
 The run follows the harness of §9 (streaming, idle timeout, runaway retries,
 per-response logs). Old tool outputs are stubbed only once the question's history
 passes `CHAT_TRIM_ABOVE_TOKENS` (60k by default), and then all at once, so the prompt
-stays on the provider's cache (ADR 0015 amendment). A failed run is run again while time
+stays on the provider's cache; if reasoning keeps the history over the limit, the next
+stubbing waits until it has grown by a third of the limit (ADR 0015 amendment). A failed run is run again while time
 remains, after a model probe; a dead model ends the question with its own text. The
 answer is checked: not empty, no HTML, not cut off, within `CHAT_MAX_ANSWER_CHARS`
 unless the asker wants detail, and always within three Telegram messages; otherwise
