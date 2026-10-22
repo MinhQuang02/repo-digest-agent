@@ -7,8 +7,8 @@
 
 Phase C turns the digest bot into an agent that members of a Telegram group can
 @mention to ask about the repositories the group follows, and that admins can use
-to manage the group's subscriptions (requirements R1–R21 of
-[`chat-agent-plan.md`](../chat-agent-plan.md)). The digests are in their P4 live
+to manage the group's subscriptions (requirements R1–R21 in
+[architecture §13](../architecture.md#13-chat-agent)). The digests are in their P4 live
 evaluation and must keep working unchanged. The bot has never received updates:
 no webhook is set and nothing polls it. The VM publishes no HTTPS endpoint that
 Telegram could call.

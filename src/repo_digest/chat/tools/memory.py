@@ -1,4 +1,4 @@
-"""The group's stored conversation, searchable also after compaction (plan §8.3)."""
+"""The group's stored conversation, searchable also after compaction (architecture §13.3)."""
 
 from pydantic_ai import RunContext
 from sqlalchemy import select

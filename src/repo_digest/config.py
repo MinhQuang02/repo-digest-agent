@@ -48,7 +48,7 @@ class Settings(BaseSettings):
     )
     data_dir: Path = Field(
         default=Path("data"),
-        description="Root of per-subscription data (git mirrors, guides, workspaces, reports)",
+        description="Root of per-subscription data (git mirrors, guides, staging, workspaces)",
     )
     sandbox_socket: Path = Field(
         default=Path("data/sandbox.sock"),
@@ -176,16 +176,16 @@ class ChatConfig(LlmConfig, ApiCredentials):
     telegram_bot_token: SecretStr
     telegram_admin_chat_id: int
     github_token: SecretStr | None = None
-    # A token of its own for questions; GITHUB_TOKEN when unset (plan D13).
+    # A token of its own for questions; GITHUB_TOKEN when unset (same account: same quota).
     chat_github_token: SecretStr | None = None
     # Master switch: off, addressed messages are dropped unanswered.
     chat_enabled: bool = True
-    # From the question's arrival to its answer (R14).
+    # From the question's arrival to its answer; past it the asker is told.
     chat_answer_timeout_seconds: float = Field(default=600.0, gt=0)
     chat_concurrency: int = Field(default=3, ge=1, le=16)
-    # Waiting questions per group before "busy" replies; 0 means no cap (D11).
+    # Waiting questions per group before "busy" replies; 0 means no cap.
     chat_max_queued_per_chat: int = Field(default=20, ge=0)
-    # Older questions (after an outage) get an apology instead of an answer (D12).
+    # Older questions (after an outage) get an apology instead of an answer.
     chat_stale_question_minutes: float = Field(default=30.0, gt=0)
     chat_tool_budget: int = Field(default=25, ge=1)
     chat_github_requests_per_question: int = Field(default=30, ge=0)
@@ -200,7 +200,8 @@ class ChatConfig(LlmConfig, ApiCredentials):
     # tokens), all at once, so the prompt stays on the provider's cache; 0 stubs them
     # at every request as the digest agents do (ADR 0015 amendment).
     chat_trim_above_tokens: int = Field(default=60_000, ge=0)
-    # Bounded GLM reasoning per request (Anthropic format); 0 leaves it off (ADR 0013).
+    # 0 leaves GLM's own reasoning on (long); a budget sends `thinking`, which the endpoint
+    # treats as almost no reasoning whatever its size (Anthropic format, ADR 0013 amendment).
     chat_thinking_budget: int = Field(default=0, ge=0)
     chat_default_cron: str = "0 8 * * *"
     chat_default_timezone: str = "Asia/Ho_Chi_Minh"

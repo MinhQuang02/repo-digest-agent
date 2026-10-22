@@ -1,4 +1,4 @@
-"""Management commands from the group (plan §5.7, D5, D6, D8).
+"""Management commands from the group (architecture §13.6).
 
 Commands are parsed by code; the agent has no write tool, so no message (and no
 prompt injection) can make it change anything. Read commands are open to every

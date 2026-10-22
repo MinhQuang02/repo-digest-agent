@@ -1,4 +1,4 @@
-"""History tools on the read-only mirror, with GitHub as the fallback (plan §8.5).
+"""History tools on the read-only mirror, with GitHub as the fallback.
 
 The mirror holds every commit and tree of the default branch up to the last sync,
 and the blobs the sync needed for the diffs of new commits. A diff whose blobs are

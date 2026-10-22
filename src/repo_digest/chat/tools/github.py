@@ -1,4 +1,4 @@
-"""Live GitHub tools (plan §6.6 and §8.5): issues, pull requests, discussions, CI,
+"""Live GitHub tools (architecture §13.2): issues, pull requests, discussions, CI,
 releases, current files and commits newer than the last sync.
 
 Every request is built by code from a repository of the group's scope; the model

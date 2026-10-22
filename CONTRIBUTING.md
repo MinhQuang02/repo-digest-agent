@@ -39,13 +39,15 @@ large files, trailing whitespace) and a `uv.lock` consistency check.
   served over `file://` that mirrors clone like GitHub).
 - Integration tests of the collection use `tests/integration/fakegithub.py`, a
   GitHub API stand-in whose HEAD, comparisons, statistics and tags come from
-  that origin repository.
+  that origin repository. Agents run on scripted models (`tests/agents.py`), and the
+  chat service talks to `tests/integration/faketelegram.py`; no test calls a real
+  LLM, GitHub or Telegram.
 - `tests/integration/` holds tests that need real services. They start a
   throwaway Postgres in Docker through testcontainers and are marked
   `integration` automatically; run them with `make test-integration`, or
   everything with `make check-all`.
-- `tests/fixtures/` holds recorded GitHub responses. Strip tokens and any
-  personal data before committing a fixture.
+- `tests/fixtures/` is for recorded GitHub responses (none yet). Strip tokens and
+  any personal data before committing a fixture.
 
 ## Commits and pull requests
 
@@ -65,8 +67,8 @@ large files, trailing whitespace) and a `uv.lock` consistency check.
 - Ruff decides formatting and import order; don't fight it.
 - Logs are structured: `log.info("event.name", key=value)`. Never log secrets;
   credential-like keys are redacted, but don't rely on that.
-- Code, comments and documentation are in English. Digest content sent to
-  Telegram is Vietnamese.
+- Code, comments and documentation are in English. Texts sent to Telegram
+  (digests, chat answers, command replies) are Vietnamese.
 
 ## Secrets
 

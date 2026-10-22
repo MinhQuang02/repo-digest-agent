@@ -1,4 +1,4 @@
-"""The chat agent's prompt, laid out for prompt caching (plan §8.1, §8.2, ADR 0015).
+"""The chat agent's prompt, laid out for prompt caching (architecture §13.3, ADR 0015).
 
 From the most stable to the least stable, so each question only extends the
 cached prefix:

@@ -1,6 +1,6 @@
 # ADR 0007: Digest retries and resumable delivery
 
-- Status: Accepted
+- Status: Accepted (amended 2026-10-16: quality first, but always delivered)
 - Date: 2026-10-15
 
 ## Context

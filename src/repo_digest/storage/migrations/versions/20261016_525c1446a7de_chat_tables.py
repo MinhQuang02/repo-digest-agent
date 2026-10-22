@@ -70,7 +70,7 @@ FUNCTIONS = {
         "SECURITY DEFINER SET search_path = public, pg_temp AS $$ "
         "SELECT DISTINCT chat_id FROM chat_questions WHERE state IN ('queued', 'running') $$"
     ),
-    # Retention of raw messages, across chats (plan D14).
+    # Retention of raw messages, across chats (CHAT_RETENTION_DAYS).
     "chat_purge_messages(timestamptz)": (
         "CREATE FUNCTION chat_purge_messages(older_than timestamptz) RETURNS integer "
         "LANGUAGE sql SECURITY DEFINER SET search_path = public, pg_temp AS $$ "

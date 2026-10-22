@@ -1,4 +1,4 @@
-"""The chat agent's run (plan §8.6, §8.7).
+"""The chat agent's run (architecture §13.2).
 
 - GLM through the harness of ADR 0010: streamed requests with the idle timeout,
   runaway responses retried alone, per-response logs. Old tool outputs are stubbed
@@ -8,7 +8,8 @@
 - The tools are read-only and bound to the group's scope (``chat.tools``). Past
   ``CHAT_TOOL_BUDGET`` the next request may only answer (``tool_choice`` none): the
   reminder alone let GLM explore for minutes more.
-- The answer is checked before it is accepted: not empty, no HTML, not cut off,
+- The answer is checked before it is accepted: not empty, not a tool call written
+  as text (GLM's own syntax, seen once the tools are closed), no HTML, not cut off,
   within ``CHAT_MAX_ANSWER_CHARS`` unless the asker wants detail, and always within
   three Telegram messages. A failing answer is sent back to be rewritten, never cut.
 - A failed run is run again while time remains, after a model probe: a dead model
@@ -51,6 +52,7 @@ _HTML = re.compile(
     r"</?(b|i|u|s|a|code|pre|br|p|div|span|table|tr|td|th|ul|ol|li|h[1-6]|blockquote)\b[^>]*>",
     re.IGNORECASE,
 )
+_TOOL_CALL_TEXT = re.compile(r"</?(tool_call|arg_key|arg_value)\b", re.IGNORECASE)
 _DETAIL = re.compile(
     r"chi tiết|cụ thể|đầy đủ|kỹ|liệt kê|tất cả|từng bước|toàn bộ|"
     r"\b(detail|detailed|in depth|full|complete|list all|step by step|everything)\b",
@@ -219,6 +221,12 @@ def answer_problems(
         return ["the answer is empty: write the answer to the question"]
     problems = []
     prose = _CODE_SPAN.sub("[code]", _FENCED.sub("[code]", body))
+    if _TOOL_CALL_TEXT.search(prose):
+        return [
+            "this is a tool call written as text, and no tool can be called now: write the "
+            "answer to the question from what the tools returned, and say what you could "
+            "not check"
+        ]
     if _HTML.search(prose):
         problems.append("do not write HTML tags; use the markdown subset (**bold**, `code`, …)")
     if looks_cut(prose):

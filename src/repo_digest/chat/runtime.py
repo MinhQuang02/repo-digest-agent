@@ -2,7 +2,7 @@
 
 - ``ConfigHolder``: the configuration, re-read every minute so a value edited in
   the database (for example ``CHAT_ANSWER_TIMEOUT_SECONDS`` or ``CHAT_ENABLED``)
-  applies without a restart (plan D10). A row that fails validation keeps the
+  applies without a restart. A row that fails validation keeps the
   previous configuration and is logged.
 - ``Slots``: the global limit on questions answered at once, resizable at runtime.
 - ``AdminNotes``: one admin note per failure kind and hour, not one per question.

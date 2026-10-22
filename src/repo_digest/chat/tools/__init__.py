@@ -1,4 +1,4 @@
-"""The chat agent's tools: read-only and bound to the group's scope (plan §8.5)."""
+"""The chat agent's tools: read-only and bound to the group's scope (architecture §13.2)."""
 
 from repo_digest.chat.tools.code import find_symbol, list_dir, read_file, read_guide, search_code
 from repo_digest.chat.tools.digests import (

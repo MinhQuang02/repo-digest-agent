@@ -1,5 +1,5 @@
 """The group's memory: verbatim recent turns, a rolling summary and member profiles
-(plan §8.3, ADR 0015).
+(architecture §13.3, ADR 0015).
 
 Only messages that addressed the bot and the bot's answers are stored. The
 verbatim history (questions and final answers; tool calls are not kept) grows

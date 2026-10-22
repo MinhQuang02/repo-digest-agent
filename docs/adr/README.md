@@ -13,15 +13,15 @@ and the old record's status is updated to point at it.
 | [0004](0004-persistent-network-less-sandbox-service.md) | Persistent network-less sandbox service | Accepted |
 | [0005](0005-secrets-in-configuration-table.md) | Secrets in the `configuration` table | Accepted |
 | [0006](0006-cron-at-most-once-per-local-day.md) | Cron: at most once per local day | Accepted |
-| [0007](0007-digest-retries-and-resumable-delivery.md) | Digest retries and resumable delivery | Accepted |
+| [0007](0007-digest-retries-and-resumable-delivery.md) | Digest retries and resumable delivery | Accepted (amended) |
 | [0008](0008-precompute-diffs-and-prefilter-in-hourly-sync.md) | Precompute diffs and prefilter in the hourly sync | Accepted |
-| [0009](0009-guide-tracks-its-own-sha.md) | The guide tracks its own SHA | Accepted |
+| [0009](0009-guide-tracks-its-own-sha.md) | The guide tracks its own SHA | Accepted (amended) |
 | [0010](0010-pydantic-ai-agent-harness.md) | Pydantic AI as the agent harness | Accepted |
 | [0011](0011-glm-imports-with-narrow-section-agents.md) | GLM 5.3 for imports, with narrow section agents | Accepted |
 | [0012](0012-tag-snapshots-over-rest-with-etag.md) | Tag snapshots over REST with an ETag | Accepted |
-| [0013](0013-glm-through-the-anthropic-format.md) | GLM 5.3 through the Anthropic format | Accepted |
+| [0013](0013-glm-through-the-anthropic-format.md) | GLM 5.3 through the Anthropic format | Accepted (amended) |
 | [0014](0014-chat-service-with-telegram-long-polling.md) | Chat service with Telegram long polling | Accepted |
-| [0015](0015-chat-memory-and-prompt-caching.md) | Chat memory and prompt caching | Accepted |
+| [0015](0015-chat-memory-and-prompt-caching.md) | Chat memory and prompt caching | Accepted (amended) |
 | [0016](0016-per-chat-authorization.md) | Per-chat authorization in two layers | Accepted |
 | [0017](0017-live-snapshots-for-the-chat-agent.md) | Live snapshots for the chat agent | Accepted |
 | [0018](0018-digests-first-guide-updates-last.md) | Digests first, guide updates last | Accepted |

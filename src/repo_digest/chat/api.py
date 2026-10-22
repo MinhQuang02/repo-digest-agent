@@ -1,4 +1,4 @@
-"""Client of the internal HTTP API for management commands (plan D8).
+"""Client of the internal HTTP API for management commands (writes go through the api, §13.6).
 
 Subscription writes from Telegram go through the same endpoints as ``curl``, so
 every existing check (repository, cron, chat confirmation, states) applies with no

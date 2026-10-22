@@ -214,9 +214,10 @@ the directory of a deleted subscription at its next hourly sweep but one.
 
 Postgres is published only on the VM's loopback interface, so connect through
 SSH. Browse the data as `repo_digest_readonly` (member of `digest_readonly`): it
-can `SELECT` from `subscriptions`, `jobs`, `runs`, `checkpoints` and the
+can `SELECT` from `subscriptions`, `jobs`, `runs`, `checkpoints`, `guide_versions`,
+`digests`, `group_analyses`, `deliveries`, `chats`, `chat_questions` and the
 `configuration_keys` view (key names and update times), but cannot read
-configuration values or change anything. Its password is
+configuration values or chat messages, or change anything. Its password is
 `READONLY_DATABASE_PASSWORD` in `/srv/repo-digest/.env`; the role is created or
 updated by `migrate` on every deploy.
 
@@ -247,7 +248,9 @@ make db-up                   # Postgres in Docker
 make migrate
 uv run repo-digest-manage set-config TELEGRAM_BOT_TOKEN   # and the other keys
 uv run repo-digest-manage set-config API_PASSWORD         # the api's login
+make run-sandbox             # the code tools' sandbox (socket data/sandbox.sock)
 make run-api                 # http://127.0.0.1:8000/docs
 make run-worker
+make run-chat                # polls the bot: stop the VM's chat service first
 make check-all               # lint, types, unit and integration tests
 ```

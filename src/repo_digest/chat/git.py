@@ -1,4 +1,4 @@
-"""Read-only git on the worker's mirrors (plan §6.5, ADR 0017).
+"""Read-only git on the worker's mirrors (ADR 0017).
 
 The chat service mounts the data directory read-only and never fetches: lazy
 fetching is disabled (``GIT_NO_LAZY_FETCH``) and no transport protocol is allowed,

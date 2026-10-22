@@ -7,17 +7,20 @@ admins manage the group's subscriptions with commands (the chat agent). Python
 3.12, FastAPI, SQLAlchemy (async) on Postgres, Pydantic AI with GLM 5.3, Docker
 Compose on one VM.
 
-Status (2026-10-17): phases P0–P3 done; P4 (daily digests) is in its 7-day live
-evaluation until about 2026-10-23; P5 (operations, evaluation) not started. Phase C
-(the chat agent) is built and deployed, evaluated together with P4. The phase
-history is in `CHANGELOG.md` under [Unreleased].
+Status (2026-10-22): phases P0–P3 done; P4 (daily digests) is in its 7-day live
+evaluation until about 2026-10-23. Phase C (the chat agent) is built, deployed and
+tuned from live use; it is evaluated together with P4 (criteria in
+`docs/architecture.md` §17), then the project stops for approval before P5
+(operations, evaluation set). The history of every phase and fix is in
+`CHANGELOG.md` under [Unreleased].
 
 ## Read first, in this order
 
 1. This file.
 2. `docs/architecture.md`, the specification. For most tasks: §4 jobs, §6–7
    change detection and completeness guarantees, §8 project guide, §9 agent
-   harness, §12 digest pipeline, §13 chat agent, §16 code layout.
+   harness, §12 digest pipeline, §13 chat agent, §16 code layout, §17 roadmap and
+   evaluation criteria.
 3. `docs/adr/README.md`: the decisions. Check them before re-deciding anything,
    especially 0007 (retries, and its "quality first, always deliver" amendment),
    0010, 0011 and 0013 (Pydantic AI, GLM), 0014–0017 (chat service, memory,
@@ -48,6 +51,7 @@ module's job and rules; read them before changing a module.
 | Database schema | `storage/models.py`, plus a new Alembic revision in `storage/migrations/versions/` (chat tables: RLS policies and grants in the revision too) |
 | Chat: polling, intake, queues, answers | `chat/service.py`; which messages count `chat/updates.py` |
 | Chat: prompt, memory, agent run | `chat/prompt.py`, `chat/memory.py`, `chat/agent.py` (answer checks, retries) |
+| Chat: run limits and cost | `chat/agent.py` (`AnswerPastBudget` past `CHAT_TOOL_BUDGET`, `trim_when_large`, `_with_thinking`); planning cap `agent/harness.py` (`_productive`) |
 | Chat: tools, scope, rendering | `chat/tools/` (`common.run_tool` is the gate), `chat/scope.py`, `chat/render.py` |
 | Chat: commands, texts | `chat/commands.py` (writes via the API), `chat/messages.py` |
 | Live snapshots (worker side) | `jobs/live.py`, `worker._sweep` |
@@ -91,9 +95,9 @@ module's job and rules; read them before changing a module.
 ```bash
 make install            # dependencies and pre-commit hooks
 make check              # ruff, mypy (strict), unit tests
-make db-up              # local Postgres for the integration tests
+make test-integration   # integration tests (Docker: own Postgres via testcontainers, real git, scripted LLM)
+make db-up              # local dev Postgres for make run-* (not needed by the tests)
 make run-chat           # chat service locally (stop the VM's chat first; CHAT_ONLY_CHATS)
-make test-integration   # integration tests (Postgres, real git, scripted LLM)
 make deploy             # sync to the VM and restart (reads the untracked .deploy.env)
 make vm-config KEY=NAME # set a configuration value on the VM (value read without echo)
 ```
@@ -104,8 +108,8 @@ make vm-config KEY=NAME # set a configuration value on the VM (value read withou
   `FunctionModel`) that writes guide sections, analyses, compositions and guide
   updates. Knobs simulate failures: `fail`, `failing_groups`,
   `compose_failures`, `update_failures`, `down`, `hang`, `before_analysis`,
-  `update_delay`, `gate`. `requests` counts calls by kind (`probe` for health
-  probes).
+  `update_delay`, `gate`; `update_text` is what a guide update writes. `requests`
+  counts calls by kind (`probe` for health probes).
 - `tests/integration/fakegithub.py` `FakeGitHub`: GitHub's REST and GraphQL on
   `respx`, backed by a real local git origin (`tests/gitrepo.py`). Script commits,
   pull requests, activity events, releases, `compare_override`, `compare_status`,
@@ -116,10 +120,11 @@ make vm-config KEY=NAME # set a configuration value on the VM (value read withou
   `chat_runtime` (the api in-process for commands, with `API_LOGIN`), `chat` (a
   started `ChatService`), `set_chat_config()`. A digest test runs the queued guide
   update with `update_guide()` (`test_digest.py`).
-- `tests/agents.py` `ScriptedChatModel`: scripted tool calls then answers; knobs
-  `hang`, `down`, `fail_runs`, `delay`, `gate`; `results`, `prompts`, `histories`
-  record what the agent saw. `tests/integration/faketelegram.py` `FakeTelegram`:
-  scripted updates (`mention`, `command`, `added`, replies), recorded sends and
+- `tests/agents.py` `ScriptedChatModel`: scripted tool calls (`calls`, all in the
+  first request) then answers; knobs `hang`, `down`, `fail_runs`, `delay`, `gate`,
+  `explore` (call the tools again at every request while `tool_choice` allows);
+  `results`, `prompts`, `histories`, `tool_choices` record what the agent saw.
+  `tests/integration/faketelegram.py` `FakeTelegram`: scripted updates (`mention`, `command`, `added`, replies), recorded sends and
   edits (and `calls` in order), member statuses, `forbidden` sends, a slow
   `action_latency`.
 - A fix comes with a test that fails without it. Prefer narrow
@@ -129,16 +134,21 @@ make vm-config KEY=NAME # set a configuration value on the VM (value read withou
 
 - Connection details are in `.deploy.env` (untracked) and the operator's notes,
   never in the repository. The stack lives in `/srv/repo-digest`
-  (`app/` code, `.env` bootstrap settings, `data/` on its own disk).
+  (`app/` code, `.env` bootstrap settings, `data/` on its own disk). Compose runs
+  from `app/` with the bootstrap file: `sudo docker compose --env-file ../.env …`
+  (without it every command fails on missing variables).
 - Before `make deploy`, check that no job is running (the worker restart
   requeues it, which counts as an attempt):
   `SELECT id, kind, state FROM jobs WHERE state IN ('queued','running')`.
   A deploy that adds a required key (like `API_PASSWORD`): first
   `DEPLOY_SERVICES="postgres migrate" make deploy`, then `make vm-config`, then
   `make deploy`.
-- Feed SQL to `psql` through stdin (`… | ssh … 'docker compose exec -T postgres
-  sh -c "psql -U \$POSTGRES_USER -d \$POSTGRES_DB -f -"'`): quotes inside SSH
-  command strings break. For long waits, poll with short SSH calls in a loop.
+- Feed SQL to `psql` through stdin (`… | ssh … 'cd /srv/repo-digest/app && sudo
+  docker compose --env-file ../.env exec -T postgres sh -c "psql -U \$POSTGRES_USER
+  -d \$POSTGRES_DB -f -"'`): quotes inside SSH command strings break. The same way,
+  `exec -T chat python - < script.py` runs a one-off script with the chat's code and
+  configuration (experiments against GLM, benchmarks); it must not send to Telegram
+  or write. For long waits, poll with short SSH calls in a loop.
 - Useful log events: `agent.response`, `agent.runaway`, `agent.output_rejected`,
   `model.probe_failed`, `digest.*`, `guide.*`, `job.*`, `chat.*`,
   `live_snapshot.*`. A run's details are in `runs.details`; a digest's report and
@@ -149,7 +159,7 @@ make vm-config KEY=NAME # set a configuration value on the VM (value read withou
   deploys: `DEPLOY_SERVICES="migrate chat" make deploy` (leaves the worker running).
 - Live tests use the groups and chat ids the person prompting gives; they type the
   test messages. Chat ids, VM addresses and accounts are never written into the
-  repository (the plan's §2.3 testing rules no longer apply).
+  repository.
 
 ## Conventions
 
@@ -163,7 +173,10 @@ make vm-config KEY=NAME # set a configuration value on the VM (value read withou
   [Unreleased] and the affected part of `docs/architecture.md`.
 - Style: ruff (line length 100), mypy strict, comments only where the code does
   not explain itself; `# fmt: skip` only on whole statements.
-- GLM 5.3 quirks: occasional runaway reasoning (handled by the harness), about 34
-  tokens/s when writing long outputs, mid-stream disconnects (handled by
-  retries). Put text limits in validators, not in the output schema: a schema
-  rejection makes GLM cut its text mid-sentence.
+- GLM 5.3 quirks: without a `thinking` parameter it reasons before answering, at
+  length on hard steps (most of the time of long chat questions and digest
+  compositions); any `thinking` parameter, whatever its budget, gives almost no
+  reasoning (ADR 0013 amendment). Occasional runaway reasoning (handled by the
+  harness), 34–87 tokens/s, mid-stream disconnects (handled by retries), automatic
+  prefix caching only (`cache_control` is rejected). Put text limits in validators,
+  not in the output schema: a schema rejection makes GLM cut its text mid-sentence.

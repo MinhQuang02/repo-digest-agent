@@ -1,4 +1,4 @@
-"""Answers as Telegram HTML (plan §8.6, ADR 0016 layer 1).
+"""Answers as Telegram HTML (architecture §13.2, ADR 0016 layer 1).
 
 The agent writes a small markdown subset: bold, italic, inline code, fenced code
 blocks, bullets, headings and links. Code converts it, escaping everything else,

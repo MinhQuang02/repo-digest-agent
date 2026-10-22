@@ -1,4 +1,4 @@
-"""What every chat tool shares (plan §8.5, ADR 0016).
+"""What every chat tool shares (architecture §13.2, ADR 0016).
 
 ``run_tool`` is the only way a tool reaches data: it counts the call against the
 question's tool budget, reports the activity for the progress message, resolves

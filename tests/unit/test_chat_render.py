@@ -118,6 +118,11 @@ def test_answer_checks() -> None:
     huge = ("Một dòng khá dài trong một đoạn. " * 4 + "\n") * 120
     assert "three Telegram messages" in problems(huge, lenient=True)[0]
     assert "a line is too long" in problems("x" * 3500 + ".", lenient=True)[0]
+    # Seen live once the tools were closed: GLM's own tool-call syntax as the answer.
+    fake = '<tool_call>github_search\nkind="pr"\nquery="GLM-4.5 in:title"</arg_value>/>'
+    assert len(problems(fake)) == 1
+    assert "tool call written as text" in problems(fake)[0]
+    assert problems("Parser GLM nhận `<tool_call>` và `<arg_value>` trong output.") == []
 
 
 def test_wants_detail() -> None:

@@ -1,6 +1,6 @@
 # ADR 0013: GLM 5.3 through the Anthropic format
 
-- Status: Accepted
+- Status: Accepted (amended 2026-10-22: reasoning is on by default)
 - Date: 2026-10-16
 
 ## Context
@@ -51,6 +51,37 @@ every cited path exists) and read as specific and accurate.
   chunk); both apply whatever the format.
 - `GLM_API_FORMAT` defaults to `anthropic` in the code; the VM already used it
   for the P3 measurements.
+
+## Amendment (2026-10-22): reasoning is on by default
+
+Measured on the live service: through the Anthropic format GLM now reasons without a
+`thinking` parameter. Over 30 hours of worker logs, digest compositions averaged 23.6k
+reasoning characters per response (118 s), guide updates 2.2k, group analyses 1.1k
+and guide agents 0.6k; in chat about 90 % of the output tokens were reasoning, and one
+question took 9.5 minutes. Any explicit `thinking` parameter (`disabled`, or `enabled`
+with a budget from 1024 to 8192 tokens) gives almost none (35–350 characters on the
+same probe, 2–5 s instead of 13–15 s): the budget does not scale the reasoning, it
+switches it off.
+
+A/B of the chat agent on 5 real questions, 2 runs per mode each, with the real tools
+and the group's memory as it was when the question was asked:
+
+| | Reasoning on (default) | Off (`CHAT_THINKING_BUDGET=1024`) |
+|---|---|---|
+| Time per question: median / mean / max | 222 / 253 / 542 s | 35 / 41 / 75 s |
+| GLM requests / tool calls per question | 7.3 / 16.7 | 4.5 / 6.7 |
+| Output tokens over the 10 runs (reasoning characters) | 102k (290k) | 13.5k (10k) |
+| Uncached input tokens / cache hits | 442k / 78 % | 125k / 84 % |
+| Answers | Accurate in 9 of 10; deeper checks (files read at each release tag); one run answered with a tool call written as text once its tools were closed (since rejected by the answer checks) | As good on questions answered by reading the code; less accurate in 4 of 10 (a release inferred from merge dates instead of the tag, twice; an incompatibility check missed; two model architectures conflated) |
+
+- `CHAT_THINKING_BUDGET` is therefore an on/off switch for chat reasoning: 0 (the
+  default) leaves GLM's reasoning on, any budget turns it almost off. It applies
+  within a minute.
+- Chat keeps the default for now: the choice between speed (about six times faster)
+  and accuracy on version and compatibility questions is the user's, at the joint
+  P4 + C evaluation.
+- The digest agents keep the default: quality comes first and their time is not
+  interactive (ADR 0007 amendment).
 
 ## Alternatives considered
 

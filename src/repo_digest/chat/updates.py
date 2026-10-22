@@ -1,4 +1,4 @@
-"""Telegram updates: which ones the chat service handles (plan §5.2).
+"""Telegram updates: which ones the chat service handles (architecture §13.1).
 
 A message **addresses** the bot when it is in a group or supergroup, is not sent
 by a bot (an anonymous admin, posting as the group, counts as a member), and
@@ -103,7 +103,7 @@ def parse(update: dict[str, Any], bot: Bot) -> Event | None:
         return None  # edited messages, channel posts, anything else
     chat = message.get("chat") or {}
     if chat.get("type") not in GROUP_TYPES:
-        return None  # private chats are never answered (R10)
+        return None  # private chats are never answered
     if new_id := message.get("migrate_to_chat_id"):
         return Migration(int(chat["id"]), int(new_id))
     if old_id := message.get("migrate_from_chat_id"):

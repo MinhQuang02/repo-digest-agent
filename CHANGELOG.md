@@ -56,6 +56,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - When reasoning keeps the history over `CHAT_TRIM_ABOVE_TOKENS` after a stubbing,
     the next stubbing waits until the history has grown by a third of the limit;
     before, it stubbed again at every request and lost the cache (ADR 0015).
+- Chat answers that are a tool call written as text (GLM's own `<tool_call>` syntax,
+  seen in a benchmark once the tools were closed past the budget) are rejected and
+  rewritten instead of being sent.
+- A/B of chat reasoning recorded (ADR 0013 amendment): GLM reasons by default through
+  the Anthropic format; any `thinking` parameter turns it almost off. Off, questions
+  took 35 s instead of 222 s (median) but 4 of 10 answers were less accurate; chat
+  keeps the default until the user decides.
+- Documentation brought in line with the code: the repository no longer depends on
+  the untracked phase C plan (requirements R1–R21 in architecture §13, the joint
+  P4 + C evaluation criteria in §17); GLM's default reasoning and the on/off
+  behaviour of `thinking` (ADR 0013 amendment); `guide_update` jobs, log events, the
+  read-only role's tables, the chat service in the README, VM command forms and
+  test knobs in `CLAUDE.md`.
 - After the first live day of phase C:
   - HTTP basic authentication on every API endpoint but `/healthz`, documentation
     included (`API_USERNAME`, default `admin`, and `API_PASSWORD` in the

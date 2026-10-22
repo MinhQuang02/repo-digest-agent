@@ -1,4 +1,4 @@
-"""Guide and code tools: the project guide and the live snapshot (plan §8.5, ADR 0017).
+"""Guide and code tools: the project guide and the live snapshot (ADR 0017).
 
 The code tools read the repository at the HEAD of the last hourly sync through the
 sandbox. The workspace comes from the group's scope (``live_snapshot`` of the

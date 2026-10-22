@@ -1,4 +1,4 @@
-"""Management commands from a group (plan §5.7): scope, admins, the API."""
+"""Management commands from a group (architecture §13.6): scope, admins, the API."""
 
 from typing import Any
 

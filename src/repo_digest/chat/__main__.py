@@ -1,4 +1,4 @@
-"""Run the chat service: ``python -m repo_digest.chat`` (plan §6.1, ADR 0014).
+"""Run the chat service: ``python -m repo_digest.chat`` (ADR 0014).
 
 Its database role sees only the ``chat_configuration`` view and, under row-level
 security, the rows of the chat it is working for (ADR 0016). Only one process may

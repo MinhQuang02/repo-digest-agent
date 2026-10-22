@@ -1,4 +1,4 @@
-"""The chat service: long polling, intake, per-group queues and answers (plan §5, §6).
+"""The chat service: long polling, intake, per-group queues and answers (architecture §13.1).
 
 1. ``getUpdates`` long polling. The next offset is stored after a batch is handled,
    so a restart neither loses nor repeats updates (questions are also deduplicated
@@ -7,15 +7,15 @@
    answered at once (``chat.commands``). A question in a group without
    subscriptions gets a fixed reply and nothing is stored. Otherwise the question
    and its text are stored, the asker gets a placeholder reply, and the question
-   joins its group's FIFO queue; a full queue gets a "busy" reply (plan D11).
+   joins its group's FIFO queue; a full queue gets a "busy" reply.
 3. Questions of one group run in order, of different groups in parallel, at most
    ``CHAT_CONCURRENCY`` at once. The clock starts when the question was sent: past
    ``CHAT_ANSWER_TIMEOUT_SECONDS`` the run is cancelled and the asker told; older
    than ``CHAT_STALE_QUESTION_MINUTES`` when it starts (after an outage), it gets an
-   apology instead (D12). While it runs, the placeholder shows the current activity
+   apology instead. While it runs, the placeholder shows the current activity
    (edited at most every few seconds) and a "typing" action keeps going.
 4. The answer replaces the placeholder (up to two more replies for a long one) and
-   starts with a clickable mention of the asker (D1). Then the group's memory is
+   starts with a clickable mention of the asker. Then the group's memory is
    compacted if it is over budget, before the group's next question.
 5. At start, questions left queued or running are taken up again; one whose answer
    was already sent is only marked answered, so nothing is answered twice.
@@ -253,7 +253,7 @@ class ChatService:
             return
         await self._ensure_chat(message)
         # After an outage, an old command is not run and an old message gets no fixed
-        # reply; an old question is stored and gets its apology (D12).
+        # reply; an old question is stored and gets its apology.
         stale = self._stale(message.date)
         if message.command:
             if stale:

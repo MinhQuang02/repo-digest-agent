@@ -5,7 +5,7 @@ cron schedule, posts a Vietnamese digest of the technical changes on the default
 branch to a Telegram chat: notable pull requests, releases and tags, breaking
 changes, and force-pushes that rewrote history.
 
-> **Status:** pre-alpha. Phases P1–P3 are done and P4 (digests) is in its live
+> **Status:** pre-alpha. Phases P0–P3 are done and P4 (digests) is in its live
 > evaluation: subscriptions get their daily Vietnamese digest, and the project
 > guide is updated after each one. The chat agent (phase C) is deployed and
 > evaluated together with P4 (see the [roadmap](docs/architecture.md#17-roadmap)).
@@ -33,29 +33,31 @@ changes, and force-pushes that rewrote history.
 ## Architecture
 
 ```text
-        curl, Swagger UI (basic auth)
-                     │
-                     ▼
-            ┌─────────────────┐  repository and chat checks
-            │  api (FastAPI)  │─────────────▶ GitHub, Telegram (create / patch only)
-            └────────┬────────┘
-                     │ subscriptions, jobs
-                     ▼
-            ┌─────────────────┐
-            │    Postgres     │  state · job queue · configuration
-            └────────┬────────┘
-                     │ claim jobs (FOR UPDATE SKIP LOCKED)
-                     ▼
-            ┌─────────────────┐  git + REST/GraphQL ──▶ GitHub
-            │ worker (asyncio)│  Anthropic / GLM    ──▶ LLMs
-            │ scheduler, jobs │  Bot API            ──▶ Telegram
-            └───┬─────────┬───┘
-     Unix socket│         │files
-                ▼         ▼
-     ┌─────────────┐   $DATA_DIR/subscriptions/<id>/
-     │  sandbox    │   mirror.git · guide/ · staging/ · reports/
-     │ no network  │◀─ workspaces/ (mounted read-only)
-     └─────────────┘
+   curl, Swagger UI (basic auth)            Telegram groups (questions, commands)
+                │                                         │ long polling
+                ▼              management commands        ▼
+       ┌─────────────────┐◀───────────────────────┌─────────────────┐ GLM, GitHub
+       │  api (FastAPI)  │                        │ chat (asyncio)  │──────────▶
+       └────────┬────────┘                        │ agent, memory   │
+                │ subscriptions, jobs             └───┬────────┬────┘
+                ▼                                     │        │ data/ read-only,
+       ┌─────────────────┐  row-level security:       │        │ sandbox socket
+       │    Postgres     │◀── one chat at a time ─────┘        │
+       │ state · queue · │                                     │
+       │ configuration   │                                     │
+       └────────┬────────┘                                     │
+                │ claim jobs (FOR UPDATE SKIP LOCKED)          │
+                ▼                                              │
+       ┌─────────────────┐  git + REST/GraphQL ──▶ GitHub      │
+       │ worker (asyncio)│  Anthropic / GLM    ──▶ LLMs        │
+       │ scheduler, jobs │  Bot API            ──▶ Telegram    │
+       └───┬─────────┬───┘                                     │
+Unix socket│         │files                                    ▼
+           ▼         ▼
+┌─────────────┐   $DATA_DIR/subscriptions/<id>/  mirror.git · guide/ · staging/
+│  sandbox    │   $DATA_DIR/workspaces/  (digest runs, live snapshots)
+│ no network  │◀─ (mounted read-only)
+└─────────────┘
 ```
 
 Read more in [docs/architecture.md](docs/architecture.md), the
@@ -75,8 +77,10 @@ make migrate          # database schema
 uv run repo-digest-manage set-config TELEGRAM_BOT_TOKEN   # see Configuration
 uv run repo-digest-manage set-config API_PASSWORD         # the API's login
 make check-all        # lint, type-check, unit and integration tests
+make run-sandbox      # the code tools' sandbox (socket data/sandbox.sock)
 make run-api          # http://127.0.0.1:8000/docs (user admin)
 make run-worker
+make run-chat         # the chat service (polls the bot: one poller per token)
 ```
 
 `make help` lists every target.

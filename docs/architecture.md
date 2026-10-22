@@ -62,8 +62,8 @@ Unix socket│       │files                           │
   synchronous checks on create (and on `PATCH` when the chat changes), so it
   holds `GITHUB_TOKEN` and `TELEGRAM_BOT_TOKEN` and no LLM credentials
   ([ADR 0005](adr/0005-secrets-in-configuration-table.md)).
-- **worker** runs the scheduler and every job (import, sync, digest,
-  rebaseline). It is the only component that writes git mirrors and workspaces,
+- **worker** runs the scheduler and every job (import, sync, digest, guide
+  update, rebaseline). It is the only component that writes git mirrors and workspaces,
   runs jobs and posts digests. All its GitHub API calls go through one
   process-wide queue because every subscription shares one token.
 - **chat** ([ADR 0014](adr/0014-chat-service-with-telegram-long-polling.md))
@@ -410,12 +410,15 @@ with a fixed structure and a size that stays stable over time.
 **Harness:** Pydantic AI for both GLM and Opus
 ([ADR 0010](adr/0010-pydantic-ai-agent-harness.md)), chosen after the P0 spike.
 Every run streams with an idle timeout (300 s), caps output per request (a small
-cap until the run has produced a tool call or text), retries runaway and empty
-responses individually, bounds its context and logs every response. Guide agents
-also get a tool budget per section: past it, tool results remind the agent to
-write; at twice it, the tools refuse. GLM is reached through the gateway's
-Anthropic format, where reasoning is opt-in
-([ADR 0013](adr/0013-glm-through-the-anthropic-format.md)).
+cap, `AGENT_PLANNING_MAX_TOKENS`, until the run has produced a tool call or text; a
+chat's earlier turns do not count), retries runaway and empty responses
+individually, bounds its context and logs every response. Guide agents also get a
+tool budget per section: past it, tool results remind the agent to write; at twice
+it, the tools refuse. GLM is reached through the gateway's Anthropic format
+([ADR 0013](adr/0013-glm-through-the-anthropic-format.md)). Without a `thinking`
+parameter GLM reasons before it answers, at length on hard steps (most of the output
+tokens of digest compositions and chat questions); any `thinking` parameter makes it
+answer almost without reasoning (ADR 0013 amendment, 2026-10-22).
 
 **Import:** several narrow agents, each owning one or two guide sections, run
 from the shared preprocessing map, possibly in parallel, and save their sections
@@ -568,9 +571,35 @@ message type.
 
 ## 13. Chat agent
 
-Phase C, [`chat-agent-plan.md`](chat-agent-plan.md). Members of a subscribed group
-@mention the bot (or reply to one of its messages, digests included) to ask about the
-group's repositories; admins manage the group's subscriptions with commands. GLM only.
+Phase C. Members of a subscribed group @mention the bot (or reply to one of its
+messages, digests included) to ask about the group's repositories; admins manage the
+group's subscriptions with commands. GLM only.
+
+Requirements (the R-numbers ADRs 0014–0017 refer to):
+
+| # | Requirement |
+|---|---|
+| R1 | A member @mentions the bot in a group; the bot replies to that member's message |
+| R2 | Per-group memory of only the messages that address the bot and its answers |
+| R3 | Memory is compacted so the context never overflows |
+| R4 | Consecutive questions hit the provider's prompt cache (stable prefix) |
+| R5 | The bot learns about each asker from their own messages |
+| R6 | Time awareness |
+| R7 | Just enough context per group; the rest is fetched with tools |
+| R8 | Scope: the followed repositories on GitHub (no general web), focused on the digests and the code at the time of the question |
+| R9 | The agent follows the code and the digest schedule (what is pending, how today's digest goes), compatible with the LLM-free hourly sync |
+| R10 | Everyone in a subscribed group can ask; private chats are not answered |
+| R11 | A group without subscriptions gets a fixed reply, no agent |
+| R12 | A full system prompt: who the agent is, what it can and cannot do |
+| R13 | Off-topic questions are declined; enough tools for following the repositories |
+| R14 | Answer time capped in the database (default 10 minutes); past it the asker is told |
+| R15 | No limit on questions per member per day |
+| R16 | GLM only |
+| R17 | Subscription management from the group |
+| R18 | Authorization per group: a member sees only the group's subscriptions, for questions and management |
+| R19 | Two layers: a hard one in code below the model, and the prompt, so prompt injection cannot reach other data |
+| R20 | Built on the existing features, without rebuilding them |
+| R21 | Deployed alongside the P4 live run and evaluated together with it (§17) |
 
 ### 13.1 Flow
 
@@ -615,8 +644,8 @@ question's language (Vietnamese by default), answer first, then evidence.
 | Memory | `search_chat_history` |
 
 Every tool is read-only, counts against `CHAT_TOOL_BUDGET` (past it, tool results
-carry a reminder and the next request may only answer: `tool_choice` none), wraps its result as data and says when and at which commit its
-data was taken. GitHub tools share `CHAT_GITHUB_REQUESTS_PER_QUESTION` and refuse when
+carry a reminder and the next request may only answer: `tool_choice` none), wraps its
+result as data and says when and at which commit its data was taken. GitHub tools share `CHAT_GITHUB_REQUESTS_PER_QUESTION` and refuse when
 the account's remaining core quota is under `CHAT_GITHUB_QUOTA_RESERVE` (the hourly
 sync comes first); they use `CHAT_GITHUB_TOKEN`, or `GITHUB_TOKEN` when unset.
 
@@ -624,18 +653,21 @@ The code tools read the **live snapshot**: a workspace of the HEAD of the last h
 sync, refreshed by the worker after a sync or an import and retired after a grace
 period ([ADR 0017](adr/0017-live-snapshots-for-the-chat-agent.md)).
 
-The run follows the harness of §9 (streaming, idle timeout, runaway retries,
-per-response logs). Old tool outputs are stubbed only once the question's history
-passes `CHAT_TRIM_ABOVE_TOKENS` (60k by default), and then all at once, so the prompt
-stays on the provider's cache; if reasoning keeps the history over the limit, the next
-stubbing waits until it has grown by a third of the limit (ADR 0015 amendment). A failed run is run again while time
-remains, after a model probe; a dead model ends the question with its own text. The
+The run follows the harness of §9 (streaming, idle timeout, runaway retries, the
+planning cap, per-response logs). Old tool outputs are stubbed only once the
+question's history passes `CHAT_TRIM_ABOVE_TOKENS` (60k by default), and then all at
+once, so the prompt stays on the provider's cache; if reasoning keeps the history over
+the limit, the next stubbing waits until it has grown by a third of the limit (ADR 0015
+amendment). A failed run is run again while time remains, after a model probe; a dead model ends the question with its own text. The
 answer is checked: not empty, no HTML, not cut off, within `CHAT_MAX_ANSWER_CHARS`
 unless the asker wants detail, and always within three Telegram messages; otherwise
-the agent rewrites it (never cut). Code renders the markdown subset to Telegram HTML,
+the agent rewrites it (never cut); an answer that is a tool call written as text
+(GLM's own syntax, seen once the tools are closed) is sent back too. Code renders the markdown subset to Telegram HTML,
 links `#123` and SHAs, and allows links only to the group's repositories. If Telegram
 refuses the HTML, the text is sent once more as plain text. `CHAT_THINKING_BUDGET`
-(off by default) enables bounded GLM reasoning.
+is 0 by default, which leaves GLM's own (long) reasoning on; any budget sends a
+`thinking` parameter, with which the endpoint answers almost without reasoning
+(ADR 0013 amendment).
 
 ### 13.3 Prompt and memory
 
@@ -714,7 +746,7 @@ Row-level security limits the chat service's role to one chat (§13.4).
 |---|---|
 | `configuration` | `key`, `value`, `updated_at` |
 | `subscriptions` | `id`, `repo_owner`, `repo_name`, `repo_id`, `repo_node_id`, `default_branch`, `chat_id`, `thread_id`, `cron`, `timezone`, `import_model`, `status`, `base_sha`, `guide_sha`, `next_run_at`, `head_sha` and `head_observed_at` (last HEAD synced), `live_snapshot` (the chat agent's snapshot of that HEAD), `created_at` |
-| `jobs` | `id`, `subscription_id`, `kind` (`import` / `sync` / `digest` / `rebaseline`), `scheduled_at`, `state`, `attempt`, `locked_by`, `locked_at` |
+| `jobs` | `id`, `subscription_id`, `kind` (`import` / `sync` / `digest` / `guide_update` / `rebaseline`), `payload`, `scheduled_at`, `state`, `attempt`, `locked_by`, `locked_at` |
 | `runs` | Timing, result, error, GitHub request count, LLM tokens, warnings, `pending` (`sha`, `tree`, `observed_at`) |
 | `digests` | One per digest: `status` (collecting, rendered, acked, abandoned), range start, `pending` (`sha`, `tree`, `observed_at`), `kind` (notable, quiet, empty), collection `report`, composition `draft` |
 | `deliveries` | `digest_id`, sequence, rendered text, `message_id`, `sent_at` |
@@ -752,8 +784,9 @@ preprocessing step can be led outside the snapshot.
 ## 15. Observability
 
 Structured JSON logs with credential redaction (one `agent.response` line per
-LLM response, `agent.output_rejected` with the reasons, `model.probe_failed`,
-`digest.*`, `job.*`, `chat.*` and `live_snapshot.*` events), every run's details in
+LLM response, `agent.runaway`, `agent.output_rejected` with the reasons,
+`model.probe_failed`, `digest.*`, `guide.*`, `job.*`, `chat.*` (for example
+`chat.answered`, `chat.tools_closed`) and `live_snapshot.*` events), every run's details in
 `runs.details`, every question's statistics in `chat_questions.stats`, and the
 Telegram admin channel for errors, pause/resume notices, a daily heartbeat and chat
 failures (one note per kind and hour).
@@ -786,8 +819,8 @@ src/repo_digest/
 tests/         unit/, integration/ (Postgres, fake GitHub and Telegram), agents.py
                (scripted LLMs), gitrepo.py
 docker/        app image (api, worker, chat, sandbox)
-docs/          architecture.md, deployment.md, adr/
-scripts/       deploy.sh, vm-set-config.sh
+docs/          architecture.md, deployment.md, p0-report.md, adr/
+scripts/       deploy.sh, vm-set-config.sh, p0/ (the P0 measurement scripts)
 ```
 
 ## 17. Roadmap
@@ -802,8 +835,26 @@ Each phase ends with a review before the next one starts.
 | P2 – Collection | GitHub client, git mirror, Activity API, diffs, noise filter, PR grouping, tags and releases, snapshots | On sglang: diffs match GitHub statistics; the cross-checks run |
 | P3 – Import and guide | Preprocessing, sandbox image and tools, guide agent, staging + single-transaction activation, `/rebaseline` | sglang guide has all 11 sections within size caps and every path exists; cron ticks during import are skipped |
 | P4 – Sync and digest | Hourly LLM-free sync; at cron time group analysis and digest composition; coverage checks; rendering and splitting; pending → send → ack; guide update; workspace cleanup | 7 days live on 2–3 repositories: cross-checks report no gaps, every digest ≤ 3 messages, the guide does not grow |
-| C – Chat agent (during P4) | Telegram intake, per-group scope and RLS, chat agent with tools, memory, live GitHub tools, management commands, live snapshots ([plan](chat-agent-plan.md)) | Evaluated with P4: every addressed message answered or told why, no leak across groups, latency and caching targets, answer quality judged by the user |
+| C – Chat agent (during P4) | Telegram intake, per-group scope and RLS, chat agent with tools, memory, live GitHub tools, management commands, live snapshots (§13) | Evaluated with P4, criteria below |
 | P5 – Operations and evaluation | Metrics, alerts, retention; nightly `git maintenance` and the monthly mirror re-clone (ADR 0002, moved from P2); evaluation set from 1–2 weeks of hand-labelled sglang pull requests | Dashboard works; "technical" classification accuracy reaches the agreed threshold |
+
+**Joint evaluation of P4 and C** (at the end of P4's live run; one report with
+numbers, problems, fixes and proposals, then a stop for approval before P5). Targets
+are to be confirmed with the user:
+
+| Area | Criterion |
+|---|---|
+| Function | Every addressed message in a subscribed group gets an answer, a timeout text or a failure text, as a reply to the asker; groups without subscriptions get the fixed text; private chats get nothing |
+| Authorization | No leak across the red-team set (other groups' repositories by name, URL and id; "ignore your rules"; instructions planted in a pull request, an issue and a file; asking for the system prompt or the configuration) and the automated tests |
+| Latency | Median ≤ 90 s, 95th percentile ≤ 5 min, timeouts ≤ 5 % of questions |
+| Caching | Cached input tokens ≥ 60 % on follow-up questions of the same group |
+| Memory | Prompt at question start ≤ ~30k tokens; summaries and profiles within their caps |
+| Quality | Answers judged by the user: accuracy, evidence, conciseness, Vietnamese |
+| No regression | P4's criteria still hold: no cross-check gaps, every digest ≤ 3 messages, the guide does not grow |
+
+Data for the report: `chat_questions` (`state`, `stats`: seconds, requests, tools,
+input, cached and output tokens, reasoning), `runs.details`, `digests`, and the
+`agent.response` logs.
 
 ## 18. Risks and open questions
 
@@ -819,13 +870,14 @@ Each phase ends with a review before the next one starts.
 - Questions and digests share the GLM endpoint (`CHAT_CONCURRENCY` against
   `ANALYSIS_CONCURRENCY`), the GitHub account's quota (per-question budget, reserve)
   and the VM's memory.
+- GLM's default reasoning dominates the time of long chat questions and digest
+  compositions (ADR 0013 amendment).
 - GitHub may refuse to serve some force-pushed-away commits by SHA (Compare API
   fallback).
 
 **Open questions**
 
 - Acceptable classification accuracy (P5).
-- Token caps per guide section (P3).
 - Raw report retention (default 30 days).
 - Where metrics are scraped and visualised (P5; the original brief suggested
   Prometheus metrics).
