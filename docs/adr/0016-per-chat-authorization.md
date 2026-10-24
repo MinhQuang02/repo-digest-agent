@@ -80,12 +80,14 @@ RLS-scoped subscription row, never from the model.
 ## Amendment (2026-10-24): the admin group
 
 The admin group (`TELEGRAM_ADMIN_CHAT_ID`) follows every group ([ADR 0020](0020-admin-group-commands.md)).
-Its commands are code-parsed, never agent tools; they read other chats one transaction
-per chat under the same policies, and four more `SECURITY DEFINER` functions list the
-chats (`chat_admin_chats`) and read or write the non-protected configuration
-(`chat_admin_config`, `chat_admin_set_config`, `chat_admin_unset_config`), refusing
-credentials, endpoints and the admin chat id themselves. The rules above stay as they are
-for every other chat and for the agent, everywhere.
+Its commands read other chats one transaction per chat under the same policies, and four
+more `SECURITY DEFINER` functions list the chats (`chat_admin_chats`) and read or write the
+non-protected configuration (`chat_admin_config`, `chat_admin_set_config`,
+`chat_admin_unset_config`), refusing credentials, endpoints and the admin chat id
+themselves. Its agent's scope is every group's subscriptions, built by code because the
+update comes from the admin chat; each tool reads a repository's rows in a transaction
+scoped to that repository's group (`ChatDeps.owners`), and the agent still has no write
+tool. The rules above stay as they are for every other chat.
 
 ## Alternatives considered
 

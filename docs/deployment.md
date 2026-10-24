@@ -149,8 +149,9 @@ worker reloads the table when it changes, except `GITHUB_TOKEN`, `GITHUB_CONCURR
 value` / `/unset KEY` change any key but the protected ones (credentials, endpoint URLs,
 `TELEGRAM_ADMIN_CHAT_ID`, `API_USERNAME`), which only `make vm-config` sets. The same
 group follows every group (`/groups`, `/subs`, `/sub`, `/digests`, `/jobs`, `/chatstats`,
-`/health`) and manages any subscription; `/help` there lists the commands. Keep only
-operators in it; its Telegram admins are the ones who can write.
+`/health`), answers questions about them (@mention the bot there, for example "which
+digests failed today and why?") and manages any subscription; `/help` there lists the
+commands. Keep only operators in it; its Telegram admins are the ones who can write.
 
 Required: `GITHUB_TOKEN` (fine-grained, public repositories read-only),
 `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ADMIN_CHAT_ID`, `API_PASSWORD` (the api's basic-auth

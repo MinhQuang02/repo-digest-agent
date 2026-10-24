@@ -646,6 +646,7 @@ characters unless the asker wants detail.
 | History (mirror, read-only) | `git_log`, `show_commit`, `get_diff` (GitHub's API for blobs the mirror lacks), `blame` (GraphQL) |
 | GitHub live | `github_search`, `github_issue`, `github_pull`, `github_list`, `github_file`, `github_commits` |
 | Memory | `search_chat_history` |
+| Admin group only (§13.8) | `admin_groups`, `admin_subscriptions`, `admin_subscription`, `admin_digests_today`, `admin_jobs`, `admin_chat_stats`, `admin_health`, `admin_config`, `admin_group_memory` |
 
 Every tool is read-only, counts against `CHAT_TOOL_BUDGET` (past it, tool results
 carry a reminder), wraps its result as data and says when and at which commit its data
@@ -760,8 +761,9 @@ startup.
 
 [ADR 0020](adr/0020-admin-group-commands.md). The chat of `TELEGRAM_ADMIN_CHAT_ID`, which
 already receives the worker's and the chat service's notices, has commands of its own;
-they are parsed only there and reach every group. A question (@mention) there gets a
-pointer to `/help` unless the admin group follows repositories of its own.
+they are parsed only there and reach every group. A question (@mention) there is
+answered by the agent over every group (below); while no group follows anything, it gets
+a pointer to `/help`.
 
 | Command | Who | Effect |
 |---|---|---|
@@ -796,6 +798,17 @@ pointer to `/help` unless the admin group follows repositories of its own.
   `GITHUB_CONCURRENCY`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ADMIN_CHAT_ID`,
   `MAX_CONCURRENT_CLONES` and `MAX_CONCURRENT_FETCHES` wait for a worker restart (the
   admin channel is told); an invalid table is reported once and ignored.
+- **Questions.** The agent runs with its own system prompt (an operations assistant that
+  only reads and explains the commands for any change), an `<admin_context>` listing
+  every chat and subscription by id (stable until one of them changes; the last digests
+  are in the new turn), every group's subscriptions as its scope and two kinds of
+  tools: the group tools of §13.2 on any subscription (`repo` is the subscription id,
+  as names repeat across groups) and the admin tools (`admin_groups`,
+  `admin_subscriptions`, `admin_subscription`, `admin_digests_today`, `admin_jobs`,
+  `admin_chat_stats`, `admin_health`, `admin_config`, `admin_group_memory`: the
+  commands' reports as plain text), which no other group's run has. Each tool reads a
+  repository's rows in a transaction scoped to that repository's group. The admin
+  group's memory, limits and answer checks are those of every group.
 
 ## 14. Storage
 

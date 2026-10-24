@@ -82,7 +82,7 @@ async def digest_status(ctx: RunContext[ChatDeps], repo: str | None = None) -> s
         deps = ctx.deps
         now, tz = deps.now(), target.timezone
         lines = [await _repo_card(deps, target), ""]
-        async with deps.db() as session:
+        async with deps.db(target) as session:
             digest = await session.scalar(
                 select(Digest)
                 .where(Digest.subscription_id == target.subscription_id)
@@ -159,7 +159,7 @@ async def list_digests(
                 query = query.where(Digest.id < int(before))
             else:
                 query = query.where(Digest.created_at < _local_day(before, target.timezone))
-        async with deps.db() as session:
+        async with deps.db(target) as session:
             rows = list(await session.scalars(query))
         if not rows:
             return f"No digest of {target.full_name} found."
@@ -186,7 +186,7 @@ async def read_digest(
 
     async def body(target: RepoScope) -> str:
         deps = ctx.deps
-        async with deps.db() as session:
+        async with deps.db(target) as session:
             row = await _find_digest(session, target, digest)
             if row is None:
                 return f"No digest {digest!r} of {target.full_name}."
@@ -208,7 +208,7 @@ async def change_analysis(ctx: RunContext[ChatDeps], ref: str, repo: str | None 
 
     async def body(target: RepoScope) -> str:
         deps = ctx.deps
-        async with deps.db() as session:
+        async with deps.db(target) as session:
             found = await _find_group(session, target, ref.strip())
         if found is None:
             return (
@@ -216,7 +216,7 @@ async def change_analysis(ctx: RunContext[ChatDeps], ref: str, repo: str | None 
                 "last digest, pending_changes lists it; github_pull reads it on GitHub."
             )
         digest, key = found
-        async with deps.db() as session:
+        async with deps.db(target) as session:
             analysis = await session.scalar(
                 select(GroupAnalysis.analysis)
                 .where(
@@ -256,7 +256,7 @@ async def pending_changes(ctx: RunContext[ChatDeps], repo: str | None = None) ->
         deps = ctx.deps
         if not target.head_sha:
             raise Refusal(f"{target.full_name} has not been synced yet")
-        async with deps.db() as session:
+        async with deps.db(target) as session:
             checkpoint = await session.scalar(
                 select(Checkpoint)
                 .where(Checkpoint.subscription_id == target.subscription_id)
@@ -278,7 +278,7 @@ async def pending_changes(ctx: RunContext[ChatDeps], repo: str | None = None) ->
         if len(added) > MAX_PENDING_COMMITS:
             return header + " Too many to group here; use git_log for the list."
         mainline = await mirror.rev_list(target.head_sha, f"^{checkpoint.sha}", first_parent=True)
-        async with deps.db() as session:
+        async with deps.db(target) as session:
             diffs = {
                 row.sha: row
                 for row in await session.scalars(
@@ -380,7 +380,7 @@ def describe_digest(
 
 async def _repo_card(deps: ChatDeps, repo: RepoScope) -> str:
     now, tz = deps.now(), repo.timezone
-    async with deps.db() as session:
+    async with deps.db(repo) as session:
         delivered = await session.scalar(
             select(Digest)
             .where(Digest.subscription_id == repo.subscription_id, Digest.acked_at.is_not(None))
@@ -465,7 +465,7 @@ async def _find_group(
 
 
 async def _groups(deps: ChatDeps, repo: RepoScope, report: dict[str, Any]) -> list[ChangeGroup]:
-    return await scoped_groups(deps.runtime, deps.scope.chat_id, repo.subscription_id, report)
+    return await scoped_groups(deps.runtime, deps.chat_of(repo), repo.subscription_id, report)
 
 
 async def scoped_groups(

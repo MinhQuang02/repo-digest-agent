@@ -165,7 +165,9 @@ MENU = (
 
 ADMIN_HELP = """\
 🛡 <b>Nhóm admin</b>: lệnh ở đây áp dụng cho mọi nhóm bot đang phục vụ; thông báo sự cố \
-của worker và chat agent cũng gửi về đây.
+của worker và chat agent cũng gửi về đây. Bạn cũng có thể @mention mình để hỏi tự do về \
+mọi nhóm, ví dụ "@{bot} hôm nay bản tin nào lỗi, vì sao?" (mình chỉ đọc; muốn thay đổi \
+thì dùng lệnh).
 
 <b>Theo dõi</b> (mọi thành viên nhóm admin)
 /groups: các nhóm, số repo, câu hỏi 24 giờ qua
@@ -215,8 +217,8 @@ ADMIN_MENU = (
 
 def admin_question_hint() -> str:
     return (
-        "Đây là nhóm admin: mình không trả lời câu hỏi tự do ở đây vì nhóm không theo dõi "
-        "repo nào. Gõ /help để xem các lệnh theo dõi và điều khiển mọi nhóm."
+        "Đây là nhóm admin, nhưng chưa nhóm nào theo dõi repo nên mình chưa có gì để trả lời. "
+        "Gõ /help để xem các lệnh của nhóm admin."
     )
 
 

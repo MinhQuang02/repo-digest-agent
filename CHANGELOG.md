@@ -108,6 +108,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The worker reloads its configuration when the table changes: jobs started afterwards
     use the new values; the keys it needs at startup wait for a restart and the admin
     channel is told; an invalid table is reported once and ignored.
+- Questions in the admin group: an @mention there is answered by the agent over every
+  group (ADR 0020 amendment). Its own system prompt and `<admin_context>` (every chat and
+  subscription by id); the group tools on any subscription by id, each reading the
+  repository's rows under that repository's group (`ChatDeps.db(repo)`); and admin tools
+  giving the reports of the admin commands as plain text, which no other group's agent
+  has. On the VM data, 8 operator questions took 3–10 s with 75–99 % cached input.
 - After the first live day of phase C:
   - HTTP basic authentication on every API endpoint but `/healthz`, documentation
     included (`API_USERNAME`, default `admin`, and `API_PASSWORD` in the

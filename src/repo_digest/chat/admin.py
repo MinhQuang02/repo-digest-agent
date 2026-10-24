@@ -14,7 +14,8 @@ no text can name another admin chat. Other chats' rows are read one chat per
 transaction under row-level security (``chat.db.scoped``). The list of chats and the
 configuration go through database functions that never return nor write credentials,
 the endpoints they are sent to, or who the operators are (``config.PROTECTED_KEY``).
-Subscription writes go through the HTTP API, as in the groups.
+Subscription writes go through the HTTP API, as in the groups. Questions (@mention)
+there are answered by the agent with the same reports as tools (``chat.tools.admin``).
 """
 
 import asyncio
@@ -172,6 +173,10 @@ class AdminCommands(Commands):
             )
 
     async def _scope(self, message: Addressed) -> ChatScope:
+        return await self.everything(message.chat_id)
+
+    async def everything(self, admin_chat: int) -> AdminScope:
+        """Every subscription of every group, each read under its own group's scope."""
         async with unscoped(self.runtime.sessions) as session:
             rows = (await session.execute(text("SELECT * FROM chat_admin_chats()"))).all()
         chats = tuple(KnownChat(int(r.chat_id), r.title, r.type, r.bot_status) for r in rows)
@@ -183,13 +188,13 @@ class AdminCommands(Commands):
             repos += own.repos
             owners |= {repo.subscription_id: chat.chat_id for repo in own.repos}
         ordered = tuple(sorted(repos, key=lambda r: r.subscription_id))
-        return AdminScope(message.chat_id, ordered, chats=chats, owners=owners)
+        return AdminScope(admin_chat, ordered, chats=chats, owners=owners)
 
     def _out_of_scope(self, scope: ChatScope, exc: OutOfScopeError) -> str:
         return f"⚠️ {escape_html(str(exc))}."
 
     def _help(self) -> str:
-        return messages.ADMIN_HELP
+        return messages.ADMIN_HELP.format(bot=escape_html(self.bot))
 
     def _not_admin(self) -> str:
         return messages.not_group_admin()
@@ -197,7 +202,9 @@ class AdminCommands(Commands):
     # Reads
 
     async def _cmd_groups(self, message: Addressed, scope: ChatScope, args: list[str]) -> str:
-        every = _admin(scope)
+        return await self.groups(_admin(scope))
+
+    async def groups(self, every: AdminScope) -> str:
         since = self.runtime.clock() - timedelta(hours=24)
         lines = [f"👥 <b>{len(every.chats)} nhóm</b> bot biết:"]
         for chat in every.chats:
@@ -220,7 +227,7 @@ class AdminCommands(Commands):
             total = sum(states.values())
             problems = total - states.get(QuestionState.ANSWERED, 0)
             line = (
-                f"• {chat.label}{' 🛡 nhóm admin' if chat.chat_id == message.chat_id else ''}: "
+                f"• {chat.label}{' 🛡 nhóm admin' if chat.chat_id == every.chat_id else ''}: "
                 f"{len(every.of(chat.chat_id))} repo; bot "
                 f"{BOT_STATUS.get(chat.bot_status or '', chat.bot_status or 'chưa ghi nhận')}; "
                 f"24 giờ: {total} câu hỏi"
@@ -233,15 +240,17 @@ class AdminCommands(Commands):
         return "\n".join(lines)
 
     async def _cmd_subs(self, message: Addressed, scope: ChatScope, args: list[str]) -> str:
-        every = _admin(scope)
+        if args and not _is_int(args[0]):
+            return "Cú pháp: <code>/subs [chat id]</code>"
+        return await self.subs(_admin(scope), int(args[0]) if args else None)
+
+    async def subs(self, every: AdminScope, chat_id: int | None = None) -> str:
         chats = every.chats
-        if args:
-            if not _is_int(args[0]):
-                return "Cú pháp: <code>/subs [chat id]</code>"
-            chats = tuple(c for c in chats if c.chat_id == int(args[0]))
+        if chat_id is not None:
+            chats = tuple(c for c in chats if c.chat_id == chat_id)
         chats = tuple(c for c in chats if every.of(c.chat_id))
         if not chats:
-            return "Chưa có subscription nào" + (" ở nhóm này." if args else ".")
+            return "Chưa có subscription nào" + (" ở nhóm này." if chat_id is not None else ".")
         count = sum(len(every.of(c.chat_id)) for c in chats)
         lines = [f"📚 <b>{count} subscription</b> ở {len(chats)} nhóm:"]
         for chat in chats:
@@ -252,7 +261,7 @@ class AdminCommands(Commands):
                     f"• #{repo.subscription_id} <b>{escape_html(repo.full_name)}</b>: "
                     f"{escape_html(_status(repo))}; <code>{escape_html(repo.cron)}</code> "
                     f"({escape_html(tz)}); kế tiếp {messages.local_time(repo.next_run_at, tz)}; "
-                    f"bản tin gần nhất {messages.local_time(repo.last_digest_at, tz)}"
+                    f"chạy gần nhất {messages.local_time(repo.last_digest_at, tz)}"
                 )
         return "\n".join(lines)
 
@@ -260,8 +269,10 @@ class AdminCommands(Commands):
         return await self._cmd_subs(message, scope, args)
 
     async def _cmd_sub(self, message: Addressed, scope: ChatScope, args: list[str]) -> str:
-        every = _admin(scope)
-        repo = every.resolve(args[0] if args else None)
+        return await self.sub(_admin(scope), args[0] if args else None)
+
+    async def sub(self, every: AdminScope, ref: str | None) -> str:
+        repo = every.resolve(ref)
         chat = every.chat(repo)
         async with scoped(self.runtime.sessions, chat.chat_id) as session:
             digests = list(
@@ -301,7 +312,7 @@ class AdminCommands(Commands):
             f"📊 #{repo.subscription_id} <b>{escape_html(repo.full_name)}</b> · {chat.label}",
             f"Trạng thái: {escape_html(_status(repo))}",
             f"Lịch <code>{escape_html(repo.cron)}</code> ({escape_html(tz)}); kế tiếp "
-            f"{messages.local_time(repo.next_run_at, tz)}; bản tin gần nhất "
+            f"{messages.local_time(repo.next_run_at, tz)}; chạy gần nhất "
             f"{messages.local_time(repo.last_digest_at, tz)}",
         ]
         sync = f"Đồng bộ gần nhất {messages.local_time(repo.last_sync_at, tz)}"
@@ -337,7 +348,9 @@ class AdminCommands(Commands):
         return await self._cmd_sub(message, scope, args)
 
     async def _cmd_jobs(self, message: Addressed, scope: ChatScope, args: list[str]) -> str:
-        every = _admin(scope)
+        return await self.jobs(_admin(scope))
+
+    async def jobs(self, every: AdminScope) -> str:
         since = self.runtime.clock() - timedelta(hours=24)
         found: list[Job] = []
         for chat in every.chats:
@@ -365,7 +378,9 @@ class AdminCommands(Commands):
         return "\n".join(lines)
 
     async def _cmd_digests(self, message: Addressed, scope: ChatScope, args: list[str]) -> str:
-        every = _admin(scope)
+        return await self.digests(_admin(scope))
+
+    async def digests(self, every: AdminScope) -> str:
         now = self.runtime.clock()
         lines = ["📰 <b>Bản tin hôm nay</b> (theo múi giờ của từng subscription):"]
         for repo in every.repos:
@@ -398,8 +413,11 @@ class AdminCommands(Commands):
         return "\n".join(lines)
 
     async def _cmd_chatstats(self, message: Addressed, scope: ChatScope, args: list[str]) -> str:
-        every = _admin(scope)
-        hours = int(args[0]) if args and args[0].isdigit() and 0 < int(args[0]) <= 720 else 24
+        hours = int(args[0]) if args and args[0].isdigit() else 24
+        return await self.chatstats(_admin(scope), hours)
+
+    async def chatstats(self, every: AdminScope, hours: int = 24) -> str:
+        hours = hours if 0 < hours <= 720 else 24
         since = self.runtime.clock() - timedelta(hours=hours)
         lines: list[str] = []
         quiet = 0
@@ -450,7 +468,9 @@ class AdminCommands(Commands):
         return "\n".join([head, *lines, *tail])
 
     async def _cmd_health(self, message: Addressed, scope: ChatScope, args: list[str]) -> str:
-        every = _admin(scope)
+        return await self.health(_admin(scope))
+
+    async def health(self, every: AdminScope) -> str:
         runtime = self.runtime
         config = runtime.settings
         lines = ["🩺 <b>Sức khỏe hệ thống</b>"]
@@ -527,8 +547,11 @@ class AdminCommands(Commands):
         return "\n".join(lines)
 
     async def _cmd_config(self, message: Addressed, scope: ChatScope, args: list[str]) -> str:
+        return await self.config(args[0] if args else "")
+
+    async def config(self, wanted: str = "") -> str:
         rows = await self._config_rows()
-        wanted = args[0].upper() if args else ""
+        wanted = wanted.strip().upper()
         if wanted:
             keys = sorted(k for k in KNOWN_KEYS | rows.keys() if wanted in k)
             if not keys:
@@ -554,10 +577,12 @@ class AdminCommands(Commands):
         return "\n".join(lines)
 
     async def _cmd_memory(self, message: Addressed, scope: ChatScope, args: list[str]) -> str:
-        every = _admin(scope)
         if not args or not _is_int(args[0]):
             return "Cú pháp: <code>/memory &lt;chat id&gt;</code> (xem /groups)"
-        chat = next((c for c in every.chats if c.chat_id == int(args[0])), None)
+        return await self.group_memory(_admin(scope), int(args[0]))
+
+    async def group_memory(self, every: AdminScope, chat_id: int) -> str:
+        chat = next((c for c in every.chats if c.chat_id == chat_id), None)
         if chat is None:
             return "Mình không biết nhóm này (xem /groups)."
         async with scoped(self.runtime.sessions, chat.chat_id) as session:

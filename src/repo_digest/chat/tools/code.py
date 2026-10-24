@@ -31,7 +31,7 @@ async def read_guide(
         deps = ctx.deps
         if target.guide_version_id is None:
             raise Refusal(f"{target.full_name} has no project guide yet")
-        async with deps.db() as session:
+        async with deps.db(target) as session:
             version = await session.get(GuideVersion, target.guide_version_id)
         if version is None:
             raise Refusal(f"{target.full_name} has no project guide yet")

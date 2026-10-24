@@ -1,6 +1,6 @@
 # ADR 0020: The admin group follows and configures every group
 
-- Status: Accepted
+- Status: Accepted (amended the same day: questions in the admin group)
 - Date: 2026-10-24
 
 ## Context
@@ -74,7 +74,31 @@ Telegram chat is not a place to type or show them.
   rule of ADR 0016 for every code path, not only the admin commands.
 - **Setting secrets from Telegram:** the value would stay in the chat history and on
   Telegram's servers.
-- **An agent (questions in natural language) for the admin group:** useful, but it needs
-  cross-chat tools under the model; commands come first, the agent can build on them.
+- **An agent (questions in natural language) for the admin group:** built on the commands
+  the same day, see the amendment below.
 - **Restarting the worker from Telegram:** the chat service has no access to Docker, by
   design; the hot reload covers every tunable except the startup keys.
+
+## Amendment (2026-10-24): questions in the admin group
+
+An @mention in the admin group is answered by the chat agent with a scope of every
+group's subscriptions:
+
+- Its own system prompt (an operations assistant that only reads and explains the
+  commands for any change) and an `<admin_context>` listing every chat and subscription
+  by id, built by code and stable until one of them changes; the last digests are in the
+  new turn, by id, as in the groups.
+- Its tools: the group tools on any subscription (`repo` is the subscription id, since
+  names repeat across groups) and `ADMIN_TOOLS` (`chat/tools/admin.py`): the reports of
+  /groups, /subs, /sub, /digests, /jobs, /chatstats, /health, /config and /memory as
+  plain text. Only the admin group's runs get them; elsewhere they are unknown tools.
+- `ChatDeps.owners` maps each subscription to its group, and every tool opens its
+  transaction in the group of the repository it reads (`ChatDeps.db(repo)`), so row-level
+  security still holds one chat per transaction. Answers may link to any subscribed
+  repository. No tool writes, and protected configuration values stay out of reach.
+- On the VM data, 8 operator questions (today's digests, the busiest group and its
+  latency, one subscription's next digest and pending commits, system health, the chat
+  configuration and how to change it, pending pull requests of one group, a request to
+  change a schedule, a request for an API key) were answered in 3–10 s with 1–4 requests
+  and 75–99 % cached input; the agent explained `/schedule 2 0 9 * * *` instead of
+  acting, and said it cannot see the key.

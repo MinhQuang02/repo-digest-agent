@@ -142,3 +142,18 @@ def test_a_delivered_digest_changes_the_new_turn_not_the_cached_prefix() -> None
     assert prompt.latest(after) == (
         "sgl-project/sglang 2026-10-16 19:00 +07 (project guide at commit ccccccc)"
     )
+
+
+def test_the_admin_context_lists_every_group_and_subscription_by_id() -> None:
+    other = replace(FLASK, subscription_id=9)
+    chats = [(-100, "Team A", "member"), (-200, None, "administrator"), (-9, "Ops", "member")]
+
+    text = prompt.admin_context(-9, chats, (SGLANG, other), {5: -100, 9: -200}, "Asia/Ho_Chi_Minh")
+
+    assert text.startswith("<admin_context>\nThis is the admin group (Telegram chat -9).")
+    assert "- Team A (chat -100): bot member; subscriptions #5" in text
+    assert "- Ops (chat -9, the admin group): bot member; subscriptions none" in text
+    assert "- #9 pallets/flask (https://github.com/pallets/flask) of (no title) (chat -200)" in text
+    assert prompt.latest([prompt.RepoCard(other, "", None)], ids=True).startswith(
+        "#9 pallets/flask none yet"
+    )

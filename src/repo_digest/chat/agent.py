@@ -19,14 +19,16 @@
 - A failed run is run again while time remains, after a model probe: a dead model
   ends the question at once (``ModelDownError``). The caller bounds everything by
   the question's deadline.
+- In the admin group (ADR 0020) the run has its own system prompt, every group's
+  subscriptions in its scope (each read under its own group) and ``ADMIN_TOOLS`` too.
 """
 
 import asyncio
 import dataclasses
 import re
 from collections.abc import AsyncIterable, Callable
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
 
 import structlog
 from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
@@ -39,12 +41,15 @@ from repo_digest.agent.harness import ResponseLogger, history_chars, trim_old_to
 from repo_digest.agent.models import ModelDownError, probe_model
 from repo_digest.chat import messages
 from repo_digest.chat.deps import ChatDeps
-from repo_digest.chat.prompt import SYSTEM_PROMPT
+from repo_digest.chat.prompt import ADMIN_SYSTEM_PROMPT, SYSTEM_PROMPT
 from repo_digest.chat.render import MAX_MESSAGES, LinkPolicy, render_answer
 from repo_digest.chat.runtime import ChatRuntime
 from repo_digest.chat.scope import ChatScope
-from repo_digest.chat.tools import TOOLS
+from repo_digest.chat.tools import ADMIN_TOOLS, TOOLS
 from repo_digest.digest.text import looks_cut
+
+if TYPE_CHECKING:
+    from repo_digest.chat.admin import AdminCommands
 
 log = structlog.get_logger(__name__)
 
@@ -75,6 +80,9 @@ class Question:
     history: list[ModelMessage]
     prefix_chars: int  # length of the asker's mention in front of the answer
     detailed: bool
+    # The admin group only: its reports, and the group of each subscription in scope.
+    admin: "AdminCommands | None" = None
+    owners: dict[int, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -110,13 +118,15 @@ async def answer(
         timezone=question.timezone,
         activity=activity,
         detailed=question.detailed,
+        owners=question.owners,
+        admin=question.admin,
     )
     agent = Agent(
         model,
         deps_type=ChatDeps,
         output_type=str,
-        instructions=SYSTEM_PROMPT,
-        tools=list(TOOLS),
+        instructions=ADMIN_SYSTEM_PROMPT if question.admin else SYSTEM_PROMPT,
+        tools=[*TOOLS, *ADMIN_TOOLS] if question.admin else list(TOOLS),
         model_settings=settings,
         retries={"tools": 3, "output": 4},
         capabilities=[

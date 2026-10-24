@@ -95,7 +95,7 @@ async def show_commit(ctx: RunContext[ChatDeps], sha: str, repo: str | None = No
             return await _commit_from_github(deps, target, sha.strip())
         info = (await mirror.commits([full]))[full]
         message = await mirror.message(full)
-        async with deps.db() as session:
+        async with deps.db(target) as session:
             diff = await session.get(CommitDiff, (target.subscription_id, full))
         if diff is not None:
             files = [
@@ -226,7 +226,7 @@ async def blame(
 async def _pull_requests(deps: ChatDeps, repo: RepoScope, shas: list[str]) -> dict[str, str]:
     if not shas:
         return {}
-    async with deps.db() as session:
+    async with deps.db(repo) as session:
         rows = await session.scalars(
             select(CommitFacts).where(
                 CommitFacts.subscription_id == repo.subscription_id, CommitFacts.sha.in_(shas)

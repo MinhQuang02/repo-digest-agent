@@ -1,5 +1,7 @@
-"""The chat agent's tools: read-only and bound to the group's scope (architecture §13.2)."""
+"""The chat agent's tools: read-only and bound to the group's scope (architecture §13.2).
+The admin group's agent also has ``ADMIN_TOOLS`` (§13.8)."""
 
+from repo_digest.chat.tools.admin import ADMIN_TOOLS
 from repo_digest.chat.tools.code import find_symbol, list_dir, read_file, read_guide, search_code
 from repo_digest.chat.tools.digests import (
     change_analysis,
@@ -28,4 +30,4 @@ TOOLS = (
     search_chat_history,
 )  # fmt: skip
 
-__all__ = ["TOOLS"]
+__all__ = ["ADMIN_TOOLS", "TOOLS"]

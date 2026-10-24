@@ -24,6 +24,7 @@ from repo_digest.storage.models import (
     QuestionState,
     Subscription,
 )
+from tests.agents import ScriptedChatModel
 from tests.integration.conftest import (
     ADMIN_CHAT,
     CHAT_ROWS,
@@ -372,3 +373,61 @@ async def test_a_failing_admin_command_still_gets_an_answer(
     reply = await admin(chat, telegram, clock, "jobs")
 
     assert reply == "⚠️ Lệnh /jobs gặp lỗi (RuntimeError); chi tiết trong log của chat."
+
+
+async def test_the_admin_groups_agent_reads_every_group(
+    chat: ChatService,
+    chat_model: ScriptedChatModel,
+    telegram: FakeTelegram,
+    clock: Clock,
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    mine, theirs = await two_groups(sessions, clock)
+    chat_model.calls = [
+        ("admin_groups", {}),
+        ("admin_subscription", {"subscription": str(mine)}),
+        ("digest_status", {"repo": str(theirs)}),  # a group tool, on another group's sub
+        ("list_digests", {"repo": str(mine)}),
+    ]
+    chat_model.answers = ["**Ổn**: Team A đã nhận bản tin, Team B chưa tới giờ."]
+    telegram.mention(ADMIN_CHAT, "hôm nay các nhóm thế nào?", at=clock())
+    await chat.poll_once(wait=0)
+    await chat.wait_idle()
+
+    groups, detail, status, digests = chat_model.results
+    assert "Team A" in groups
+    assert "Team B" in groups
+    assert "<b>" not in groups  # the commands' reply without its markup
+    assert "GitError: fetch timed out" in detail  # Team A's rows, under Team A's scope
+    assert "pallets/flask" in status  # Team B's rows, under Team B's scope
+    assert "acked, notable" in digests  # Team A's digest, under Team A's scope
+    [asked] = chat_model.prompts
+    assert asked.startswith("<admin_context>")
+    assert f"- #{theirs} pallets/flask (https://github.com/pallets/flask) of Team B" in asked
+    assert f"Last digest delivered: #{mine} sgl-project/sglang" in asked
+    answer = telegram.edits[-1]
+    assert answer["chat_id"] == ADMIN_CHAT
+    assert "<b>Ổn</b>: Team A" in answer["text"]
+    async with sessions() as session:
+        stored = list(await session.scalars(select(ChatQuestion).order_by(ChatQuestion.id)))
+    assert [(q.chat_id, q.state) for q in stored][-1] == (ADMIN_CHAT, QuestionState.ANSWERED)
+
+
+async def test_a_member_groups_agent_has_no_admin_tools(
+    chat: ChatService,
+    chat_model: ScriptedChatModel,
+    telegram: FakeTelegram,
+    clock: Clock,
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    await two_groups(sessions, clock)
+    chat_model.calls = [("admin_groups", {}), ("digest_status", {"repo": "pallets/flask"})]
+    telegram.mention(GROUP, "các nhóm khác thế nào?", at=clock())
+    await chat.poll_once(wait=0)
+    await chat.wait_idle()
+
+    unknown, refused = chat_model.results
+    assert "Unknown tool name: 'admin_groups'" in unknown
+    assert "does not follow" in refused
+    assert not any("Team B" in r for r in chat_model.results)
+    assert "<admin_context>" not in chat_model.prompts[0]

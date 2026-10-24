@@ -6,7 +6,8 @@
 2. Intake keeps only what addresses the bot (``chat.updates``). A command is
    answered at once (``chat.commands``; in the admin group ``chat.admin``, which
    ``CHAT_ENABLED=false`` does not stop, so it can be turned back on). A question in
-   a group without subscriptions gets a fixed reply and nothing is stored.
+   a group without subscriptions gets a fixed reply and nothing is stored; in the
+   admin group a question reaches every group's subscriptions.
    Otherwise the question and its text are stored, the asker gets a placeholder
    reply, and the question joins its group's FIFO queue; a full queue gets a "busy"
    reply.
@@ -38,7 +39,7 @@ from sqlalchemy.dialects.postgresql import insert
 
 from repo_digest.agent.models import ModelDownError
 from repo_digest.chat import agent, memory, messages, prompt
-from repo_digest.chat.admin import AdminCommands
+from repo_digest.chat.admin import AdminCommands, AdminScope
 from repo_digest.chat.api import ApiUnavailableError
 from repo_digest.chat.commands import Commands
 from repo_digest.chat.db import scoped, unscoped
@@ -279,8 +280,7 @@ class ChatService:
             reply = await commands.handle(message)
             await self._reply(message, reply)
             return
-        async with scoped(self.runtime.sessions, message.chat_id) as session:
-            scope = await build_scope(session, message.chat_id)
+        scope = await self._scope_for(message.chat_id)
         if not scope.repos or not message.text:
             if not stale:
                 if not scope.repos:
@@ -538,44 +538,53 @@ class ChatService:
         """The run's prompt and history; None if the group no longer follows anything."""
         runtime, chat_id = self.runtime, question.chat_id
         config = runtime.settings
-        async with scoped(runtime.sessions, chat_id) as session:
-            scope = await build_scope(session, chat_id)
-            last_digests = dict(
-                (
-                    await session.execute(
-                        select(Digest.subscription_id, func.max(Digest.acked_at)).group_by(
-                            Digest.subscription_id
-                        )
-                    )
-                ).all()
-            )
-            text_row = await session.scalar(
-                select(ChatMessage.text).where(
-                    ChatMessage.chat_id == chat_id,
-                    ChatMessage.question_id == question.id,
-                    ChatMessage.role == "user",
-                )
-            )
+        admin = self._admin_scope(chat_id) is not None
+        scope = await self._scope_for(chat_id)
         if not scope.repos:
             return None
-        timezone = scope.timezone or config.chat_default_timezone
-        cards = [
-            prompt.RepoCard(
-                repo, await self._overview(chat_id, repo), last_digests.get(repo.subscription_id)
-            )
-            for repo in scope.repos
-        ]
+        owners = scope.owners if isinstance(scope, AdminScope) else {}
+        last_digests: dict[int, datetime | None] = {}
+        for owner in sorted(set(owners.values()) or {chat_id}):
+            async with scoped(runtime.sessions, owner) as session:
+                last_digests |= dict(
+                    (
+                        await session.execute(
+                            select(Digest.subscription_id, func.max(Digest.acked_at)).group_by(
+                                Digest.subscription_id
+                            )
+                        )
+                    ).all()
+                )
+        if isinstance(scope, AdminScope):
+            timezone = config.chat_default_timezone
+            cards = [
+                prompt.RepoCard(repo, "", last_digests.get(repo.subscription_id))
+                for repo in scope.repos
+            ]
+            chats = [(c.chat_id, c.title, c.bot_status) for c in scope.chats]
+            context = prompt.admin_context(chat_id, chats, scope.repos, owners, timezone)
+        else:
+            timezone = scope.timezone or config.chat_default_timezone
+            cards = [
+                prompt.RepoCard(
+                    repo,
+                    await self._overview(chat_id, repo),
+                    last_digests.get(repo.subscription_id),
+                )
+                for repo in scope.repos
+            ]
+            context = prompt.group_context(scope, cards, timezone)
         stored = await memory.load(runtime, chat_id, exclude_question=question.id)
-        head = prompt.memory_head(prompt.group_context(scope, cards, timezone), stored.summary)
+        head = prompt.memory_head(context, stored.summary)
         turns = memory.prompt_turns(stored, config.chat_history_max_tokens)
         history = prompt.history(head, turns, timezone)
-        question_text = text_row or ""
+        question_text = await self._question_text(chat_id, question.id)
         sender = asker.label
         text_prompt = prompt.new_turn(
             now=runtime.clock(),
             asked_at=question.received_at,
             timezone=timezone,
-            latest=prompt.latest(cards),
+            latest=prompt.latest(cards, ids=admin),
             asker=sender,
             profile=await memory.profile_of(runtime, chat_id, asker.id),
             question=question_text,
@@ -590,7 +599,35 @@ class ChatService:
             history=history,
             prefix_chars=len(messages.mention(asker)) + 2,
             detailed=agent.wants_detail(question_text),
+            admin=self.admin_commands if admin else None,
+            owners=owners,
         )
+
+    async def _question_text(self, chat_id: int, question_id: int) -> str:
+        async with scoped(self.runtime.sessions, chat_id) as session:
+            text_row = await session.scalar(
+                select(ChatMessage.text).where(
+                    ChatMessage.chat_id == chat_id,
+                    ChatMessage.question_id == question_id,
+                    ChatMessage.role == "user",
+                )
+            )
+        return text_row or ""
+
+    def _admin_scope(self, chat_id: int) -> AdminCommands | None:
+        """The admin group's commands when ``chat_id`` is the admin group."""
+        if chat_id == self.runtime.settings.telegram_admin_chat_id:
+            return self.admin_commands
+        return None
+
+    async def _scope_for(self, chat_id: int) -> ChatScope:
+        """What a question may touch: the group's subscriptions; in the admin group every
+        group's (ADR 0020)."""
+        admin = self._admin_scope(chat_id)
+        if admin is not None:
+            return await admin.everything(chat_id)
+        async with scoped(self.runtime.sessions, chat_id) as session:
+            return await build_scope(session, chat_id)
 
     async def _overview(self, chat_id: int, repo: RepoScope) -> str:
         """The first paragraph of the guide's overview (cached per guide version)."""
@@ -667,8 +704,7 @@ class ChatService:
         self, question: ChatQuestion, asker: Sender, result: agent.Answer, started: datetime
     ) -> None:
         chat_id = question.chat_id
-        async with scoped(self.runtime.sessions, chat_id) as session:
-            scope = await build_scope(session, chat_id)
+        scope = await self._scope_for(chat_id)
         parts = render_answer(
             result.text,
             prefix=messages.mention(asker) + ",",

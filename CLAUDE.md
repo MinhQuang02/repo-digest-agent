@@ -55,6 +55,7 @@ module's job and rules; read them before changing a module.
 | Chat: tools, scope, rendering | `chat/tools/` (`common.run_tool` is the gate), `chat/scope.py`, `chat/render.py` |
 | Chat: commands, texts | `chat/commands.py` (writes via the API), `chat/messages.py` |
 | Admin group: commands, config edits | `chat/admin.py` (`AdminScope`, `AdminCommands`); key rules `config.py` (`KNOWN_KEYS`, `PROTECTED_KEY`, `check_value`); SQL functions in the `admin_group` revision; worker reload `worker.reload_config` |
+| Admin group: questions | `ChatService._build` and `_scope_for`; prompt `prompt.ADMIN_SYSTEM_PROMPT`, `prompt.admin_context`; tools `chat/tools/admin.py`; per-repo scoping `ChatDeps.db(repo)` |
 | Live snapshots (worker side) | `jobs/live.py`, `worker._sweep` |
 
 ## Invariants: do not break (each is covered by tests)
@@ -84,9 +85,11 @@ module's job and rules; read them before changing a module.
   agent has no write tool (writes are commands, through the API, admins only); only
   messages that address the bot are stored; links in answers only to the group's
   repositories. One poller per bot token.
-- Admin group (ADR 0020): its commands exist only in the chat of
-  `TELEGRAM_ADMIN_CHAT_ID` (from the update, never from text), read other chats one
-  transaction per chat, and write only through the API or the `chat_admin_*` functions;
+- Admin group (ADR 0020): its commands and its agent's every-group scope exist only in
+  the chat of `TELEGRAM_ADMIN_CHAT_ID` (from the update, never from text); they read
+  other chats one transaction per chat (a tool: the group of the repository it reads,
+  `ChatDeps.db(repo)`), the admin tools exist only in its runs, and writes go only
+  through its commands, the API or the `chat_admin_*` functions;
   protected keys (credentials, endpoint URLs, `TELEGRAM_ADMIN_CHAT_ID`, `API_USERNAME`)
   are never shown nor set from Telegram, which the database functions enforce too. A
   configuration change never stops the worker's planning.
