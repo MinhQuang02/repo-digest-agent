@@ -781,6 +781,7 @@ a pointer to `/help`.
 | `/subscribe <chat id> <repo_url> [cron] [timezone]` | admin | `POST /subscriptions` for that chat (its confirmation is posted there) |
 | `/unsubscribe`, `/schedule`, `/run`, `/rebaseline`, `/retry <id> …` | admin | The group commands, on any subscription; `<id>` or `owner/name` when only one group follows it |
 | `/forget <chat id>` | admin | Clear a group's memory, after `confirm` |
+| `/announce <all\|chat id,…> <text>` | admin | A message from the operators to groups (`all`: every group the bot is still in, not the admin group; chat ids: known groups only). It is shown as a draft first and sent on `/announce confirm` by the same admin within 15 minutes (`/announce cancel` drops it); the text is escaped, its lines kept, at most 3,500 characters; forum groups get it in their digests' topic; the reply lists the groups it could not reach |
 
 - "Member" is anyone who can post in the admin group, "admin" its Telegram admins (as in
   §13.6). The admin group must hold operators only.

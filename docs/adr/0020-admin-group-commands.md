@@ -1,6 +1,6 @@
 # ADR 0020: The admin group follows and configures every group
 
-- Status: Accepted (amended the same day: questions in the admin group)
+- Status: Accepted (amended the same day: questions in the admin group, announcements)
 - Date: 2026-10-24
 
 ## Context
@@ -102,3 +102,15 @@ group's subscriptions:
   change a schedule, a request for an API key) were answered in 3–10 s with 1–4 requests
   and 75–99 % cached input; the agent explained `/schedule 2 0 9 * * *` instead of
   acting, and said it cannot see the key.
+
+## Amendment (2026-10-24): announcements
+
+`/announce <all|chat id,…> <text>` (Telegram admins of the admin group) sends the
+operators' message to groups. Because a message to many groups cannot be taken back, it
+is a draft first: the reply shows it exactly as the groups will see it and the groups it
+goes to, and only `/announce confirm` from the same admin within 15 minutes sends it
+(`/announce cancel` drops it; drafts live in the chat process and a restart forgets
+them). `all` is every group the bot is still in, without the admin group; chat ids must
+be known groups. The text is escaped (no markup, no injected HTML), keeps its lines and
+is at most one message long; a forum group gets it in the topic of its digests. The reply
+lists the groups that refused it. The agent has no such tool: it explains the command.

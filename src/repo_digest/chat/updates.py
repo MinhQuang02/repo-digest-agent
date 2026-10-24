@@ -25,7 +25,7 @@ COMMANDS = (
 # Commands of the admin group only (ADR 0020); its own subscriptions keep COMMANDS.
 ADMIN_COMMANDS = (
     "groups", "subs", "sub", "jobs", "digests", "chatstats", "health", "config", "set",
-    "unset",
+    "unset", "announce",
 )  # fmt: skip
 ALLOWED_UPDATES = ("message", "my_chat_member")
 GROUP_TYPES = ("group", "supergroup")
@@ -67,6 +67,7 @@ class Addressed:
     reply_to_message_id: int | None = None
     reply_to_bot: bool = False
     reply_to_text: str | None = None  # the bot's message it replies to
+    raw_args: str = ""  # the arguments with their line breaks (``args`` is one line)
 
 
 @dataclass(frozen=True)
@@ -172,6 +173,7 @@ def _addressed(
         reply_to_message_id=reply.get("message_id"),
         reply_to_bot=reply_to_bot,
         reply_to_text=(reply.get("text") or reply.get("caption")) if reply_to_bot else None,
+        raw_args=args.strip(),
     )
 
 

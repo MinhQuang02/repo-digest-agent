@@ -114,6 +114,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   repository's rows under that repository's group (`ChatDeps.db(repo)`); and admin tools
   giving the reports of the admin commands as plain text, which no other group's agent
   has. On the VM data, 8 operator questions took 3–10 s with 75–99 % cached input.
+- `/announce <all|chat id,…> <text>` in the admin group (its Telegram admins): a draft
+  shown as the groups will see it, sent on `/announce confirm` by the same admin within
+  15 minutes (`/announce cancel` drops it); escaped text with its lines kept, at most
+  3,500 characters, forum groups in their digests' topic, failures listed (ADR 0020
+  amendment). Commands keep their arguments' line breaks in `Addressed.raw_args`.
 - After the first live day of phase C:
   - HTTP basic authentication on every API endpoint but `/healthz`, documentation
     included (`API_USERNAME`, default `admin`, and `API_PASSWORD` in the

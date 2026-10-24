@@ -187,3 +187,12 @@ def test_admin_commands_are_ours_only_in_the_admin_group() -> None:
     event = parse(bare, BOT, admin_chat=-100)
     assert isinstance(event, Addressed)
     assert (event.command, event.args) == ("set", "CHAT_TOOL_BUDGET 7")
+
+
+def test_raw_arguments_keep_their_lines() -> None:
+    text = "/announce all Bảo trì\nlúc 22:00"
+    event = parse(message(text, entities=[mention(0, 9, "bot_command")]), BOT, admin_chat=-100)
+
+    assert isinstance(event, Addressed)
+    assert event.args == "all Bảo trì lúc 22:00"
+    assert event.raw_args == "all Bảo trì\nlúc 22:00"

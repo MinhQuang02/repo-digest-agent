@@ -31,8 +31,9 @@ changes, and force-pushes that rewrote history.
   Each group sees only its own repositories, enforced below the model.
 - **An admin group.** The chat that receives the operator notices follows every group
   (subscriptions, today's digests, jobs, question statistics, health), answers
-  operators' questions about all of them, and changes the configuration and any group's
-  subscriptions with its own commands; credentials stay out of Telegram.
+  operators' questions about all of them, changes the configuration and any group's
+  subscriptions with its own commands and sends announcements to the groups; credentials
+  stay out of Telegram.
 
 ## Architecture
 

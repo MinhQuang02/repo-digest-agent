@@ -7,7 +7,9 @@ chat service already report problems. There, commands reach every group:
   /chatstats, /health, /config, /memory.
 - Writes, for its Telegram admins: /set and /unset (configuration), and the group
   commands on any subscription (/subscribe <chat id> …, /unsubscribe, /schedule, /run,
-  /rebaseline, /retry) and /forget <chat id>.
+  /rebaseline, /retry), /forget <chat id> and /announce (a message to groups: shown as a
+  draft first, sent on ``/announce confirm`` by the same admin within 15 minutes, to
+  known groups only).
 
 Authorization comes from the update: only a command sent in that chat gets here, and
 no text can name another admin chat. Other chats' rows are read one chat per
@@ -20,6 +22,7 @@ there are answered by the agent with the same reports as tools (``chat.tools.adm
 
 import asyncio
 import math
+import re
 import shutil
 import statistics
 import time
@@ -64,17 +67,20 @@ from repo_digest.storage.models import (
     QuestionState,
     Run,
 )
-from repo_digest.telegram.client import escape_html
+from repo_digest.telegram.client import TelegramError, escape_html
 
 log = structlog.get_logger(__name__)
 
 ADMIN_WRITES = frozenset(
     {"set", "unset", "subscribe", "unsubscribe", "schedule", "run", "rebaseline", "retry",
-     "forget"}
+     "forget", "announce"}
 )  # fmt: skip
 CONFIRM = ("confirm", "xacnhan", "xác_nhận")
 PROBE_SECONDS = 20.0  # a command is answered inline: the probe must not hold the intake
 MAX_VALUE_SHOWN = 150
+DRAFT_MINUTES = 15
+MAX_ANNOUNCEMENT = 3500  # characters, so the message stays one Telegram message
+GONE = ("left", "kicked", "migrated")  # chats the bot can no longer post to
 BOT_STATUS = {
     "member": "thành viên",
     "administrator": "admin",
@@ -107,6 +113,15 @@ class KnownChat:
     @property
     def label(self) -> str:
         return f"<b>{escape_html(self.title or '(chưa rõ tên)')}</b> <code>{self.chat_id}</code>"
+
+
+@dataclass(frozen=True)
+class Draft:
+    """An announcement waiting for its author's ``/announce confirm``."""
+
+    targets: tuple[KnownChat, ...]
+    text: str
+    at: datetime
 
 
 @dataclass(frozen=True, eq=False)
@@ -161,6 +176,7 @@ class AdminCommands(Commands):
         super().__init__(runtime, bot_username)
         self.activity = activity  # the chat service's running questions and compactions
         self.started = time.monotonic()
+        self.drafts: dict[int, Draft] = {}  # by author: one announcement each
 
     async def handle(self, message: Addressed) -> str:
         try:
@@ -686,6 +702,77 @@ class AdminCommands(Commands):
         await memory.forget_group(self.runtime, chat.chat_id)
         log.info("chat.admin_forget", chat_id=chat.chat_id, by=message.sender.id)
         return f"🧹 Đã xóa trí nhớ của {chat.label}."
+
+    async def _cmd_announce(self, message: Addressed, scope: ChatScope, args: list[str]) -> str:
+        every = _admin(scope)
+        found = re.match(r"(\S+)\s*(.*)", message.raw_args, re.DOTALL)
+        word, text_ = (found.group(1), found.group(2).strip()) if found else ("", "")
+        if word.lower() == "confirm":
+            return await self._announce(message, every)
+        if word.lower() == "cancel":
+            dropped = self.drafts.pop(message.sender.id, None)
+            return "🗑 Đã hủy bản nháp thông báo." if dropped else "Không có bản nháp nào."
+        if not word or not text_:
+            return (
+                "Cú pháp: <code>/announce &lt;all|chat id,…&gt; &lt;nội dung&gt;</code> (nội dung "
+                "có thể nhiều dòng; xem chat id ở /groups)"
+            )
+        targets = self._targets(every, word)
+        if isinstance(targets, str):
+            return targets
+        if len(text_) > MAX_ANNOUNCEMENT:
+            return f"⚠️ Nội dung dài {len(text_)} ký tự, tối đa {MAX_ANNOUNCEMENT}."
+        self.drafts[message.sender.id] = Draft(targets, text_, self.runtime.clock())
+        names = ", ".join(chat.label for chat in targets)
+        return (
+            f"📝 <b>Bản nháp</b> gửi tới {len(targets)} nhóm: {names}\n\n"
+            f"{messages.announcement(text_)}\n\n"
+            f"Gõ <code>/announce confirm</code> trong {DRAFT_MINUTES} phút để gửi, "
+            "<code>/announce cancel</code> để hủy."
+        )
+
+    async def _announce(self, message: Addressed, every: AdminScope) -> str:
+        draft = self.drafts.pop(message.sender.id, None)
+        if draft is None:
+            return "Không có bản nháp nào của bạn: gõ <code>/announce &lt;all|chat id&gt; …</code>."
+        if self.runtime.clock() - draft.at > timedelta(minutes=DRAFT_MINUTES):
+            return f"⌛ Bản nháp đã quá {DRAFT_MINUTES} phút; gõ lại lệnh để tạo bản mới."
+        html = messages.announcement(draft.text)
+        failed: list[str] = []
+        for chat in draft.targets:
+            # Forum groups get it in the topic their digests go to.
+            topic = next((r.thread_id for r in every.of(chat.chat_id) if r.thread_id), None)
+            try:
+                await self.runtime.telegram.send_message(chat.chat_id, html, thread_id=topic)
+            except TelegramError as exc:
+                failed.append(f"{chat.label} ({escape_html(exc.description[:120])})")
+        sent = len(draft.targets) - len(failed)
+        log.info("chat.announcement_sent", sent=sent, failed=len(failed), by=message.sender.id)
+        if not failed:
+            return f"📢 Đã gửi thông báo tới {sent}/{len(draft.targets)} nhóm."
+        return f"⚠️ Đã gửi tới {sent}/{len(draft.targets)} nhóm; không gửi được: " + "; ".join(
+            failed
+        )
+
+    def _targets(self, every: AdminScope, word: str) -> tuple[KnownChat, ...] | str:
+        """The groups ``word`` names: ``all`` (every group the bot is in, not the admin
+        group), or chat ids separated by commas, among the known groups only."""
+        if word.lower() == "all":
+            chosen = tuple(
+                c for c in every.chats
+                if c.chat_id != every.chat_id and (c.bot_status or "") not in GONE
+            )  # fmt: skip
+            return chosen or "Chưa có nhóm nào để gửi."
+        known = {c.chat_id: c for c in every.chats}
+        picked: list[KnownChat] = []
+        for part in word.split(","):
+            if not _is_int(part) or int(part) not in known:
+                return f"⚠️ Mình không biết nhóm <code>{escape_html(part)}</code> (xem /groups)."
+            if int(part) == every.chat_id:
+                return "⚠️ Không gửi thông báo vào chính nhóm admin."
+            if known[int(part)] not in picked:
+                picked.append(known[int(part)])
+        return tuple(picked)
 
     # Helpers
 

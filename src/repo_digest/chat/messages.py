@@ -187,6 +187,8 @@ thì dùng lệnh).
 /schedule &lt;id&gt; &lt;cron&gt; [múi giờ]: đổi lịch bản tin
 /run, /rebaseline, /retry &lt;id&gt;: chạy bản tin ngay, viết lại guide, thử lại import
 /forget &lt;chat id&gt;: xóa trí nhớ của một nhóm (cần xác nhận)
+/announce &lt;all|chat id,…&gt; &lt;nội dung&gt;: gửi thông báo tới các nhóm (xem trước, rồi \
+<code>/announce confirm</code>; <code>/announce cancel</code> để hủy)
 
 &lt;id&gt; là số subscription (xem /subs), hoặc <code>owner/name</code> khi chỉ một nhóm \
 theo dõi repo đó. Token, khóa API, URL endpoint và chat id của nhóm admin không xem hay \
@@ -212,6 +214,7 @@ ADMIN_MENU = (
     ("rebaseline", "Admin: viết lại guide dự án"),
     ("retry", "Admin: thử lại import lỗi"),
     ("forget", "Admin: xóa trí nhớ của một nhóm"),
+    ("announce", "Admin: gửi thông báo tới các nhóm"),
 )
 
 
@@ -220,6 +223,11 @@ def admin_question_hint() -> str:
         "Đây là nhóm admin, nhưng chưa nhóm nào theo dõi repo nên mình chưa có gì để trả lời. "
         "Gõ /help để xem các lệnh của nhóm admin."
     )
+
+
+def announcement(text: str) -> str:
+    """An operator's announcement as the groups see it: their text, escaped, lines kept."""
+    return f"📢 <b>Thông báo từ quản trị viên</b>\n\n{escape_html(text)}"
 
 
 def not_group_admin() -> str:

@@ -34,7 +34,7 @@ from tests.integration.conftest import (
     add_subscription,
     set_chat_config,
 )
-from tests.integration.faketelegram import ALICE_ID, FakeTelegram
+from tests.integration.faketelegram import ALICE_ID, BOB, BOB_ID, FakeTelegram
 
 GROUP = -1001
 OTHER = -1002
@@ -431,3 +431,78 @@ async def test_a_member_groups_agent_has_no_admin_tools(
     assert "does not follow" in refused
     assert not any("Team B" in r for r in chat_model.results)
     assert "<admin_context>" not in chat_model.prompts[0]
+
+
+async def test_an_announcement_is_drafted_then_sent_by_its_author(
+    chat: ChatService,
+    telegram: FakeTelegram,
+    clock: Clock,
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    _, theirs = await two_groups(sessions, clock)
+    async with sessions() as session, session.begin():
+        sub = await session.get(Subscription, theirs)
+        assert sub is not None
+        sub.thread_id = 42  # Team B's digests go to a forum topic
+        session.add(Chat(chat_id=-1003, type="group", title="Gone", bot_status="kicked",
+                         settings={}))  # fmt: skip
+    text = "Bảo trì lúc 22:00, <b>không</b> phải HTML\nBot nghỉ   10 phút."
+
+    refused = await admin(chat, telegram, clock, "announce", f"all {text}")
+    assert refused == "Lệnh này chỉ admin của nhóm admin dùng được."
+    operator(telegram, chat)
+    draft = await admin(chat, telegram, clock, "announce", f"all {text}")
+    assert "Bản nháp" in draft
+    assert "Team A" in draft
+    assert "Team B" in draft
+    assert "Gone" not in draft  # the bot was removed from it
+    assert telegram.sent_to(GROUP) == []
+    assert telegram.sent_to(OTHER) == []
+
+    telegram.statuses[(ADMIN_CHAT, BOB_ID)] = "administrator"
+    other_admin = await admin(chat, telegram, clock, "announce", "confirm", user=BOB)
+    assert "Không có bản nháp nào của bạn" in other_admin
+    done = await admin(chat, telegram, clock, "announce", "confirm")
+
+    assert done == "📢 Đã gửi thông báo tới 2/2 nhóm."
+    [to_a] = telegram.sent_to(GROUP)
+    [to_b] = telegram.sent_to(OTHER)
+    assert to_a["text"] == (
+        "📢 <b>Thông báo từ quản trị viên</b>\n\n"
+        "Bảo trì lúc 22:00, &lt;b&gt;không&lt;/b&gt; phải HTML\nBot nghỉ 10 phút."  # lines kept
+    )
+    assert "message_thread_id" not in to_a
+    assert to_b["message_thread_id"] == 42
+    again = await admin(chat, telegram, clock, "announce", "confirm")
+    assert "Không có bản nháp nào" in again  # sent once
+
+
+async def test_announcement_targets_expiry_and_failures(
+    chat: ChatService,
+    telegram: FakeTelegram,
+    clock: Clock,
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    await two_groups(sessions, clock)
+    operator(telegram, chat)
+
+    assert "không biết nhóm" in await admin(chat, telegram, clock, "announce", "-5 xin chào")
+    to_admin = await admin(chat, telegram, clock, "announce", f"{ADMIN_CHAT} xin chào")
+    assert "chính nhóm admin" in to_admin
+    assert "Cú pháp" in await admin(chat, telegram, clock, "announce", "all")
+    too_long = await admin(chat, telegram, clock, "announce", "all " + "x" * 3501)
+    assert "tối đa 3500" in too_long
+    await admin(chat, telegram, clock, "announce", f"{OTHER} lần một")
+    assert "Đã hủy" in await admin(chat, telegram, clock, "announce", "cancel")
+    await admin(chat, telegram, clock, "announce", f"{OTHER},{GROUP} lần hai")
+    clock.advance(timedelta(minutes=16))
+    assert "quá 15 phút" in await admin(chat, telegram, clock, "announce", "confirm")
+
+    await admin(chat, telegram, clock, "announce", f"{OTHER},{GROUP} lần ba")
+    telegram.forbidden = 1  # Team B refuses it
+    done = await admin(chat, telegram, clock, "announce", "confirm")
+
+    assert done.startswith("⚠️ Đã gửi tới 1/2 nhóm; không gửi được: <b>Team B</b>")
+    assert "not enough rights" in done
+    assert [m["text"].endswith("lần ba") for m in telegram.sent_to(GROUP)] == [True]
+    assert telegram.sent_to(OTHER) == []
