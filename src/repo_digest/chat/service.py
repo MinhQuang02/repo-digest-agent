@@ -4,10 +4,12 @@
    so a restart neither loses nor repeats updates (questions are also deduplicated
    on chat and message id). Only one process may poll a bot token.
 2. Intake keeps only what addresses the bot (``chat.updates``). A command is
-   answered at once (``chat.commands``). A question in a group without
-   subscriptions gets a fixed reply and nothing is stored. Otherwise the question
-   and its text are stored, the asker gets a placeholder reply, and the question
-   joins its group's FIFO queue; a full queue gets a "busy" reply.
+   answered at once (``chat.commands``; in the admin group ``chat.admin``, which
+   ``CHAT_ENABLED=false`` does not stop, so it can be turned back on). A question in
+   a group without subscriptions gets a fixed reply and nothing is stored.
+   Otherwise the question and its text are stored, the asker gets a placeholder
+   reply, and the question joins its group's FIFO queue; a full queue gets a "busy"
+   reply.
 3. Questions of one group run in order, of different groups in parallel, at most
    ``CHAT_CONCURRENCY`` at once. The clock starts when the question was sent: past
    ``CHAT_ANSWER_TIMEOUT_SECONDS`` the run is cancelled and the asker told; older
@@ -36,10 +38,11 @@ from sqlalchemy.dialects.postgresql import insert
 
 from repo_digest.agent.models import ModelDownError
 from repo_digest.chat import agent, memory, messages, prompt
+from repo_digest.chat.admin import AdminCommands
 from repo_digest.chat.api import ApiUnavailableError
 from repo_digest.chat.commands import Commands
 from repo_digest.chat.db import scoped, unscoped
-from repo_digest.chat.render import LinkPolicy, render_answer, to_plain
+from repo_digest.chat.render import LinkPolicy, render_answer, split_lines, to_plain
 from repo_digest.chat.runtime import ChatRuntime, Slots
 from repo_digest.chat.scope import ChatScope, RepoScope, build_scope
 from repo_digest.chat.tools.digests import describe_digest, scoped_groups
@@ -86,6 +89,7 @@ class ChatService:
         self.only_chats = only_chats
         self.bot: Bot | None = None
         self.commands: Commands | None = None
+        self.admin_commands: AdminCommands | None = None
         self.queues: dict[int, deque[int]] = {}
         self.runners: dict[int, asyncio.Task[None]] = {}
         self.compactions: dict[int, asyncio.Task[None]] = {}
@@ -102,9 +106,14 @@ class ChatService:
         me = await telegram.get_me()
         self.bot = Bot(int(me["id"]), str(me["username"]))
         self.commands = Commands(self.runtime, self.bot.username)
+        self.admin_commands = AdminCommands(
+            self.runtime, self.bot.username, activity=self._activity
+        )
         await telegram.delete_webhook()
         try:
             await telegram.set_my_commands(messages.MENU)
+            admin = self.runtime.settings.telegram_admin_chat_id
+            await telegram.set_my_commands(messages.ADMIN_MENU, scope="chat", chat_id=admin)
         except TelegramError as exc:
             log.warning("chat.set_commands_failed", error=exc.description)
         async with unscoped(self.runtime.sessions) as session:
@@ -198,7 +207,7 @@ class ChatService:
 
     async def handle_update(self, update: dict[str, Any]) -> None:
         assert self.bot is not None  # noqa: S101
-        event = parse(update, self.bot)
+        event = parse(update, self.bot, admin_chat=self.runtime.settings.telegram_admin_chat_id)
         if self.only_chats and _chat_of(event) not in self.only_chats:
             event = None
         match event:
@@ -253,7 +262,8 @@ class ChatService:
 
     async def _on_message(self, message: Addressed) -> None:
         config = self.runtime.settings
-        if not config.chat_enabled:
+        admin = message.chat_id == config.telegram_admin_chat_id
+        if not config.chat_enabled and not (admin and message.command):
             self.dropped += 1
             return
         await self._ensure_chat(message)
@@ -264,19 +274,19 @@ class ChatService:
             if stale:
                 log.info("chat.stale_command", chat_id=message.chat_id, command=message.command)
                 return
-            assert self.commands is not None  # noqa: S101
-            reply = await self.commands.handle(message)
+            commands = self.admin_commands if admin else self.commands
+            assert commands is not None  # noqa: S101
+            reply = await commands.handle(message)
             await self._reply(message, reply)
             return
         async with scoped(self.runtime.sessions, message.chat_id) as session:
             scope = await build_scope(session, message.chat_id)
         if not scope.repos or not message.text:
             if not stale:
-                text_ = (
-                    messages.no_subscription()
-                    if not scope.repos
-                    else (messages.empty_question(message.sender))
-                )
+                if not scope.repos:
+                    text_ = messages.admin_question_hint() if admin else messages.no_subscription()
+                else:
+                    text_ = messages.empty_question(message.sender)
                 await self._reply(message, text_)
             return
         question_id = await self._store_question(message)
@@ -790,12 +800,17 @@ class ChatService:
     # Telegram
 
     async def _reply(self, message: Addressed, html: str) -> None:
+        """A command's reply; a long one (the admin group's lists) in several messages."""
         try:
-            await self._send(
-                message.chat_id, html, thread_id=message.thread_id, reply_to=message.message_id
-            )
+            for part in split_lines(html):
+                await self._send(
+                    message.chat_id, part, thread_id=message.thread_id, reply_to=message.message_id
+                )
         except TelegramError as exc:
             log.warning("chat.reply_failed", chat_id=message.chat_id, error=exc.description)
+
+    def _activity(self) -> dict[str, int]:
+        return {"questions": self.slots.busy, "compactions": len(self.compactions)}
 
     async def _send(
         self, chat_id: int, html: str, *, thread_id: int | None = None, reply_to: int | None = None

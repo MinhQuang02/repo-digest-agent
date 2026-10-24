@@ -136,11 +136,21 @@ it never appears in a command line, shell history or output. On the VM itself:
 cd /srv/repo-digest/app
 sudo docker compose --env-file ../.env run --rm -T migrate repo-digest-manage list-config
 sudo docker compose --env-file ../.env run --rm -T migrate repo-digest-manage check-config
-sudo docker compose --env-file ../.env restart api worker   # configuration is read at startup
+sudo docker compose --env-file ../.env restart api   # the api reads it at startup
 ```
 
 The chat service re-reads its keys every minute, so `CHAT_*` values (for example
-`CHAT_ANSWER_TIMEOUT_SECONDS` or `CHAT_ENABLED=false`) apply without a restart.
+`CHAT_ANSWER_TIMEOUT_SECONDS` or `CHAT_ENABLED=false`) apply without a restart. The
+worker reloads the table when it changes, except `GITHUB_TOKEN`, `GITHUB_CONCURRENCY`,
+`TELEGRAM_BOT_TOKEN`, `TELEGRAM_ADMIN_CHAT_ID`, `MAX_CONCURRENT_CLONES` and
+`MAX_CONCURRENT_FETCHES`, which need `restart worker` (check first that no job runs).
+
+**From the admin group** (ADR 0020): `/config` shows the configuration and `/set KEY
+value` / `/unset KEY` change any key but the protected ones (credentials, endpoint URLs,
+`TELEGRAM_ADMIN_CHAT_ID`, `API_USERNAME`), which only `make vm-config` sets. The same
+group follows every group (`/groups`, `/subs`, `/sub`, `/digests`, `/jobs`, `/chatstats`,
+`/health`) and manages any subscription; `/help` there lists the commands. Keep only
+operators in it; its Telegram admins are the ones who can write.
 
 Required: `GITHUB_TOKEN` (fine-grained, public repositories read-only),
 `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ADMIN_CHAT_ID`, `API_PASSWORD` (the api's basic-auth

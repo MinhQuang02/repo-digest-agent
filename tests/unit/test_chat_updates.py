@@ -177,3 +177,13 @@ def test_membership_and_migrations() -> None:
         message("", migrate_from_chat_id=-100, chat={"id": -1009, "type": "supergroup"}), BOT
     )
     assert arrived == Migration(-100, -1009)
+
+
+def test_admin_commands_are_ours_only_in_the_admin_group() -> None:
+    bare = message("/set CHAT_TOOL_BUDGET 7", entities=[mention(0, 4, "bot_command")])
+
+    assert parse(bare, BOT) is None  # another bot's command in a member group
+    assert parse(bare, BOT, admin_chat=-999) is None
+    event = parse(bare, BOT, admin_chat=-100)
+    assert isinstance(event, Addressed)
+    assert (event.command, event.args) == ("set", "CHAT_TOOL_BUDGET 7")

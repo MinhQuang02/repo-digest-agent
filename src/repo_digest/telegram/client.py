@@ -157,14 +157,19 @@ class TelegramClient:
         await self._call("deleteWebhook", {"drop_pending_updates": False})
 
     async def set_my_commands(
-        self, commands: Sequence[tuple[str, str]], *, scope: str = "all_group_chats"
+        self,
+        commands: Sequence[tuple[str, str]],
+        *,
+        scope: str = "all_group_chats",
+        chat_id: int | None = None,
     ) -> None:
+        """The command menu for a scope; ``chat_id`` with the ``chat`` scope (one chat)."""
+        target: dict[str, Any] = {"type": scope}
+        if chat_id is not None:
+            target["chat_id"] = chat_id
         await self._call(
             "setMyCommands",
-            {
-                "commands": [{"command": c, "description": d} for c, d in commands],
-                "scope": {"type": scope},
-            },
+            {"commands": [{"command": c, "description": d} for c, d in commands], "scope": target},
         )
 
     async def bot_status(self, chat_id: int) -> str:

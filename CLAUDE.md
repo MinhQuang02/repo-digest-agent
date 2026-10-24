@@ -54,6 +54,7 @@ module's job and rules; read them before changing a module.
 | Chat: run limits and cost | `chat/agent.py` (`AnswerPastBudget` past `CHAT_TOOL_BUDGET` or `CHAT_TOOL_ROUNDS`, `trim_when_large`, `with_thinking`); planning cap `agent/harness.py` (`_productive`) |
 | Chat: tools, scope, rendering | `chat/tools/` (`common.run_tool` is the gate), `chat/scope.py`, `chat/render.py` |
 | Chat: commands, texts | `chat/commands.py` (writes via the API), `chat/messages.py` |
+| Admin group: commands, config edits | `chat/admin.py` (`AdminScope`, `AdminCommands`); key rules `config.py` (`KNOWN_KEYS`, `PROTECTED_KEY`, `check_value`); SQL functions in the `admin_group` revision; worker reload `worker.reload_config` |
 | Live snapshots (worker side) | `jobs/live.py`, `worker._sweep` |
 
 ## Invariants: do not break (each is covered by tests)
@@ -83,6 +84,12 @@ module's job and rules; read them before changing a module.
   agent has no write tool (writes are commands, through the API, admins only); only
   messages that address the bot are stored; links in answers only to the group's
   repositories. One poller per bot token.
+- Admin group (ADR 0020): its commands exist only in the chat of
+  `TELEGRAM_ADMIN_CHAT_ID` (from the update, never from text), read other chats one
+  transaction per chat, and write only through the API or the `chat_admin_*` functions;
+  protected keys (credentials, endpoint URLs, `TELEGRAM_ADMIN_CHAT_ID`, `API_USERNAME`)
+  are never shown nor set from Telegram, which the database functions enforce too. A
+  configuration change never stops the worker's planning.
 - The sandbox has no network and only reads workspaces; repository content is
   data, never instructions.
 - The HTTP API needs basic auth on every endpoint but `/healthz`, and does not start
@@ -118,11 +125,14 @@ make vm-config KEY=NAME # set a configuration value on the VM (value read withou
   sandbox service, a frozen `Clock`), `sent_texts()` to read Telegram messages;
   for the chat: `chat_sessions` (a real `digest_chat` login role under RLS),
   `chat_runtime` (the api in-process for commands, with `API_LOGIN`), `chat` (a
-  started `ChatService`), `set_chat_config()`. A digest test runs the queued guide
-  update with `update_guide()` (`test_digest.py`).
+  started `ChatService`), `set_chat_config()`; the admin group is `ADMIN_CHAT`
+  (`test_chat_admin.py` seeds the configuration table with `CHAT_ROWS` where a test
+  needs the chat to reload it). A digest test runs the queued guide update with
+  `update_guide()` (`test_digest.py`).
 - `tests/agents.py` `ScriptedChatModel`: scripted tool calls (`calls`, all in the
   first request) then answers; knobs `hang`, `down`, `fail_runs`, `delay`, `gate`,
   `explore` (call the tools again at every request while `tool_choice` allows),
+  `stops_when_told` (stop exploring once a tool result says to answer),
   `compaction_gate`; `results`, `prompts`, `histories`, `tool_choices`,
   `compaction_settings` record what the agent saw. `ChatService.wait_idle()` also
   waits for memory compactions (`answered()` in `test_chat_service.py` does not).

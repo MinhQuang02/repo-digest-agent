@@ -91,6 +91,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Memory compaction runs beside the group's questions instead of before the next
     one, once the group has been quiet for `CHAT_COMPACT_IDLE_MINUTES` (30, when the
     gateway's cache has expired anyway) or at once past 1.25 times the budget.
+- The admin group (`TELEGRAM_ADMIN_CHAT_ID`) follows and configures every group from
+  Telegram (ADR 0020, architecture §13.8):
+  - Commands parsed only there: `/groups`, `/subs`, `/sub`, `/digests`, `/jobs`,
+    `/chatstats`, `/health`, `/config`, `/memory <chat id>` for its members; for its
+    Telegram admins `/set` and `/unset` (any configuration key but credentials, endpoint
+    URLs, `TELEGRAM_ADMIN_CHAT_ID` and `API_USERNAME`, checked against the config models,
+    cron expressions and time zones) and the group commands on any subscription
+    (`/subscribe <chat id> …`, `/unsubscribe`, `/schedule`, `/run`, `/rebaseline`,
+    `/retry` by id) and `/forget <chat id>`. Its own command menu; long replies split.
+  - Other chats are read one transaction per chat under row-level security; a migration
+    adds `SECURITY DEFINER` functions for the list of chats and for the configuration,
+    which refuse protected keys themselves.
+  - `CHAT_ENABLED=false` no longer stops the admin group's commands; a question there
+    points to `/help`.
+  - The worker reloads its configuration when the table changes: jobs started afterwards
+    use the new values; the keys it needs at startup wait for a restart and the admin
+    channel is told; an invalid table is reported once and ignored.
 - After the first live day of phase C:
   - HTTP basic authentication on every API endpoint but `/healthz`, documentation
     included (`API_USERNAME`, default `admin`, and `API_PASSWORD` in the

@@ -161,7 +161,7 @@ def _pack(blocks: list[str]) -> list[str]:
     messages: list[str] = []
     current = ""
     for block in blocks:
-        pieces = [block] if len(block) <= MAX_MESSAGE else _split_lines(block)
+        pieces = [block] if len(block) <= MAX_MESSAGE else split_lines(block)
         for piece in pieces:
             candidate = f"{current}\n\n{piece}" if current else piece
             if len(candidate) <= MAX_MESSAGE:
@@ -174,7 +174,8 @@ def _pack(blocks: list[str]) -> list[str]:
     return messages
 
 
-def _split_lines(block: str) -> list[str]:
+def split_lines(block: str) -> list[str]:
+    """Messages of at most 4096 characters, split between lines (also command replies)."""
     pieces, current = [], ""
     for line in block.split("\n"):
         candidate = f"{current}\n{line}" if current else line

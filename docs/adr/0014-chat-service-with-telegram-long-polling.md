@@ -1,6 +1,6 @@
 # ADR 0014: Chat service with Telegram long polling
 
-- Status: Accepted
+- Status: Accepted (amended 2026-10-24: the worker reloads its configuration, ADR 0020)
 - Date: 2026-10-16
 
 ## Context
@@ -61,8 +61,8 @@ Telegram could call.
 - One more process on a 3.8 GiB VM (memory measured at deployment).
 - A second poller anywhere (another session, a test script) makes Telegram refuse
   one of them with 409 Conflict; the procedure is documented in `deployment.md`.
-- The worker and the api keep reading their configuration at startup; only `chat`
-  reloads it.
+- The api keeps reading its configuration at startup. Since ADR 0020 the worker also
+  reloads it when the table changes (except the keys it needs at startup).
 
 ## Alternatives considered
 

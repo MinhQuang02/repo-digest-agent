@@ -10,6 +10,7 @@ from repo_digest.jobs import handlers
 from repo_digest.jobs.handlers import Outcome, Services
 from repo_digest.scheduler import queue
 from repo_digest.storage.models import (
+    Configuration,
     Job,
     JobKind,
     JobState,
@@ -22,6 +23,7 @@ from repo_digest.worker import Worker
 from tests.agents import ScriptedGuideModel
 from tests.integration.conftest import (
     ADMIN_CHAT,
+    BOT_TOKEN,
     GITHUB_API,
     TELEGRAM,
     Clock,
@@ -255,3 +257,42 @@ async def test_guide_updates_leave_a_slot_for_digests_and_syncs(
     assert list(worker.kinds.values()) == [JobKind.GUIDE_UPDATE]  # now the second one
     release.set()
     await asyncio.gather(*worker.tasks)
+
+
+async def test_the_worker_reloads_configuration_edited_while_it_runs(
+    services: Services, mock_http: respx.MockRouter
+) -> None:
+    async def put(**values: str) -> None:
+        async with services.sessions() as session, session.begin():
+            for key, value in values.items():
+                await session.merge(Configuration(key=key, value=value))
+
+    mock_http.post(f"{TELEGRAM}/sendMessage").respond(json=telegram_ok())
+    await put(GITHUB_TOKEN="github_pat_test", TELEGRAM_BOT_TOKEN=BOT_TOKEN,
+              TELEGRAM_ADMIN_CHAT_ID=str(ADMIN_CHAT))  # fmt: skip
+    worker = Worker(services, "test-worker")
+    await worker.tick()  # the table as the worker started with it
+    assert worker.services.config.max_concurrent_jobs == 2
+
+    await put(MAX_CONCURRENT_JOBS="3", SYNC_INTERVAL_MINUTES="30", GITHUB_CONCURRENCY="8")
+    await worker.tick()
+
+    assert worker.services.config.max_concurrent_jobs == 3
+    assert worker.sync_interval == timedelta(minutes=30)
+    assert services.config.max_concurrent_jobs == 2  # what running jobs hold is unchanged
+    [note] = sent_texts(mock_http, ADMIN_CHAT)
+    assert "GITHUB_CONCURRENCY chỉ áp dụng sau khi worker khởi động lại" in note
+
+    await put(MAX_CONCURRENT_JOBS="lots")
+    await worker.tick()
+
+    assert worker.services.config.max_concurrent_jobs == 3  # an invalid table is ignored
+    assert "MAX_CONCURRENT_JOBS" in sent_texts(mock_http, ADMIN_CHAT)[-1]
+    await worker.tick()
+    assert len(sent_texts(mock_http, ADMIN_CHAT)) == 2  # reported once
+
+    await put(MAX_CONCURRENT_JOBS="4", HEARTBEAT_CRON="every morning")  # past check_value
+    await worker.tick()  # the planning still runs
+
+    assert worker.services.config.max_concurrent_jobs == 3
+    assert "HEARTBEAT_* không hợp lệ" in sent_texts(mock_http, ADMIN_CHAT)[-1]

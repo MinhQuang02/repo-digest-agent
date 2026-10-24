@@ -20,9 +20,10 @@ and the old record's status is updated to point at it.
 | [0011](0011-glm-imports-with-narrow-section-agents.md) | GLM 5.3 for imports, with narrow section agents | Accepted |
 | [0012](0012-tag-snapshots-over-rest-with-etag.md) | Tag snapshots over REST with an ETag | Accepted |
 | [0013](0013-glm-through-the-anthropic-format.md) | GLM 5.3 through the Anthropic format | Accepted (amended) |
-| [0014](0014-chat-service-with-telegram-long-polling.md) | Chat service with Telegram long polling | Accepted |
+| [0014](0014-chat-service-with-telegram-long-polling.md) | Chat service with Telegram long polling | Accepted (amended) |
 | [0015](0015-chat-memory-and-prompt-caching.md) | Chat memory and prompt caching | Accepted (amended) |
-| [0016](0016-per-chat-authorization.md) | Per-chat authorization in two layers | Accepted |
+| [0016](0016-per-chat-authorization.md) | Per-chat authorization in two layers | Accepted (amended) |
 | [0017](0017-live-snapshots-for-the-chat-agent.md) | Live snapshots for the chat agent | Accepted |
 | [0018](0018-digests-first-guide-updates-last.md) | Digests first, guide updates last | Accepted |
 | [0019](0019-http-basic-auth-for-the-api.md) | HTTP basic authentication for the api | Accepted |
+| [0020](0020-admin-group-commands.md) | The admin group follows and configures every group | Accepted |

@@ -7,6 +7,9 @@ bot, or replies to one of the bot's messages. Everything else is dropped on
 arrival and never stored: messages that do not address the bot, private chats,
 channel posts, edited messages. Only text and captions are read.
 
+The admin group (``TELEGRAM_ADMIN_CHAT_ID``) has commands of its own (ADR 0020); a
+bare one is taken as ours only there, so other groups never see them.
+
 Entity offsets count UTF-16 code units, as Telegram defines them.
 """
 
@@ -18,6 +21,11 @@ from typing import Any
 COMMANDS = (
     "help", "repos", "status", "subscribe", "unsubscribe", "schedule", "run", "rebaseline",
     "retry", "memory", "forget", "forget_me",
+)  # fmt: skip
+# Commands of the admin group only (ADR 0020); its own subscriptions keep COMMANDS.
+ADMIN_COMMANDS = (
+    "groups", "subs", "sub", "jobs", "digests", "chatstats", "health", "config", "set",
+    "unset",
 )  # fmt: skip
 ALLOWED_UPDATES = ("message", "my_chat_member")
 GROUP_TYPES = ("group", "supergroup")
@@ -94,7 +102,7 @@ class Migration:
 Event = Addressed | Membership | Migration
 
 
-def parse(update: dict[str, Any], bot: Bot) -> Event | None:
+def parse(update: dict[str, Any], bot: Bot, *, admin_chat: int | None = None) -> Event | None:
     """The event an update carries for the chat service, or None to drop it."""
     if member := update.get("my_chat_member"):
         return _membership(member)
@@ -108,10 +116,13 @@ def parse(update: dict[str, Any], bot: Bot) -> Event | None:
         return Migration(int(chat["id"]), int(new_id))
     if old_id := message.get("migrate_from_chat_id"):
         return Migration(int(old_id), int(chat["id"]))
-    return _addressed(message, chat, bot)
+    commands = COMMANDS + ADMIN_COMMANDS if int(chat["id"]) == admin_chat else COMMANDS
+    return _addressed(message, chat, bot, commands)
 
 
-def _addressed(message: dict[str, Any], chat: dict[str, Any], bot: Bot) -> Addressed | None:
+def _addressed(
+    message: dict[str, Any], chat: dict[str, Any], bot: Bot, commands: tuple[str, ...]
+) -> Addressed | None:
     sender = _sender(message, chat)
     if sender is None:
         return None
@@ -135,7 +146,7 @@ def _addressed(message: dict[str, Any], chat: dict[str, Any], bot: Bot) -> Addre
             name = name.lower()
             if target and target.lower() != bot.username.lower():
                 return None  # a command for another bot
-            if target or name in COMMANDS:
+            if target or name in commands:
                 command, args_from = name, offset + length
     reply = message.get("reply_to_message") or {}
     reply_to_bot = (reply.get("from") or {}).get("id") == bot.id

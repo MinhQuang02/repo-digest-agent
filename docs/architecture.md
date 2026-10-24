@@ -744,13 +744,58 @@ group's subscriptions; the chat and topic come from the update. Admins are the
 group's creator, administrators and anonymous admins (`getChatMember`, cached).
 Commands are registered with `setMyCommands` for group chats. Writes call the api
 with its basic-auth login (`API_USERNAME`, `API_PASSWORD`); a refused login is
-logged, noted to the admin channel and answered as "API unavailable".
+logged, noted to the admin channel and answered as "API unavailable". Long replies
+are split between lines into several messages.
 
 ### 13.7 Configuration
 
 The chat service reads the `chat_configuration` view (its `CHAT_*` keys, the
-Telegram, GitHub and GLM keys and the api login) and re-reads it every minute; `CHAT_ENABLED=false`
-stops answering within a minute. Keys and defaults: `ChatConfig` in `config.py`.
+Telegram, GitHub and GLM keys and the api login) and re-reads it every minute (at once
+after the admin group's `/set`); `CHAT_ENABLED=false` stops answering within a minute,
+except the admin group's commands. Keys and defaults: `ChatConfig` in `config.py`. The
+worker reloads its configuration when the table changes (§13.8); the api reads it at
+startup.
+
+### 13.8 Admin group
+
+[ADR 0020](adr/0020-admin-group-commands.md). The chat of `TELEGRAM_ADMIN_CHAT_ID`, which
+already receives the worker's and the chat service's notices, has commands of its own;
+they are parsed only there and reach every group. A question (@mention) there gets a
+pointer to `/help` unless the admin group follows repositories of its own.
+
+| Command | Who | Effect |
+|---|---|---|
+| `/help` | member | The admin group's commands |
+| `/groups` | member | Every known chat: title, chat id, subscriptions, the bot's status, questions in 24 h |
+| `/subs [chat id]` (`/repos`) | member | Every subscription, by group: status, schedule, next and last digest |
+| `/sub <id>` (`/status`) | member | One subscription: schedule, last sync and HEAD, commits waiting for the next digest, guide and snapshot commits, recent digests and jobs with errors |
+| `/digests` | member | Today's digest of every subscription (in its time zone): sent, running, retrying, failed, not yet due |
+| `/jobs` | member | Running and queued jobs, failures of the last 24 h |
+| `/chatstats [hours]` | member | Questions per group: answered, timed out, failed; median and 90th percentile seconds; cache hits; output tokens |
+| `/health` | member | GLM probe (20 s at most), GitHub quota of the chat's token, free space of the data disk, the worker's last job, the chat service, the last configuration change |
+| `/config [filter]` | member | Keys set in the table, or every known key containing the filter with its default and the services that read it; protected keys show only whether they are set |
+| `/memory <chat id>` | member | A group's summary and how much it stores |
+| `/set <KEY> <value>`, `/unset <KEY>` | admin | Write or remove a configuration row, after checking the key and the value; the reply says when it applies |
+| `/subscribe <chat id> <repo_url> [cron] [timezone]` | admin | `POST /subscriptions` for that chat (its confirmation is posted there) |
+| `/unsubscribe`, `/schedule`, `/run`, `/rebaseline`, `/retry <id> …` | admin | The group commands, on any subscription; `<id>` or `owner/name` when only one group follows it |
+| `/forget <chat id>` | admin | Clear a group's memory, after `confirm` |
+
+- "Member" is anyone who can post in the admin group, "admin" its Telegram admins (as in
+  §13.6). The admin group must hold operators only.
+- Other chats' rows are read one chat per transaction under row-level security; the list
+  of chats and the configuration go through `SECURITY DEFINER` functions
+  (`chat_admin_chats`, `chat_admin_config`, `chat_admin_set_config`,
+  `chat_admin_unset_config`) that neither return nor write protected keys: credentials,
+  the endpoints they are sent to and the operators' identity (`…TOKEN`, `…_KEY`,
+  `…PASSWORD`, `…SECRET`, `…_URL`, `TELEGRAM_ADMIN_CHAT_ID`, `API_USERNAME`). Those
+  stay `make vm-config` over SSH.
+- A value must parse as every service that reads it would parse it (types, bounds, cron
+  expressions, time zones). The chat applies it at once; the worker reloads the table
+  when its row count or latest `updated_at` changes, at its next loop: jobs started
+  afterwards use the new values, running jobs keep theirs. `GITHUB_TOKEN`,
+  `GITHUB_CONCURRENCY`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ADMIN_CHAT_ID`,
+  `MAX_CONCURRENT_CLONES` and `MAX_CONCURRENT_FETCHES` wait for a worker restart (the
+  admin channel is told); an invalid table is reported once and ignored.
 
 ## 14. Storage
 
@@ -827,7 +872,8 @@ src/repo_digest/
   sandbox/     sandbox service (server) and its client
   telegram/    Bot API client, message texts, HTML rendering and splitting
   chat/        chat service: polling, intake, queues, scope, agent, prompt, tools,
-               memory, commands, answer rendering (§13)
+               memory, commands, the admin group's commands (admin.py), answer
+               rendering (§13)
   storage/     Postgres models, migrations, database setup
   config.py    bootstrap settings and the configuration-table schema
   logs.py      structured logging with redaction

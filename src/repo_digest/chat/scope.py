@@ -72,6 +72,19 @@ class ChatScope:
             return None
         return counts[0][0]
 
+    def matching(self, text: str) -> list[RepoScope]:
+        """The entries ``text`` names: ``owner/name`` or a GitHub URL, else a bare name,
+        else a subscription id."""
+        if url := _URL.match(text):
+            text = f"{url.group(1)}/{url.group(2).removesuffix('.git')}"
+        lowered = text.lower().removesuffix(".git")
+        matches = [r for r in self.repos if r.full_name.lower() == lowered]
+        if not matches and "/" not in lowered:
+            matches = [r for r in self.repos if r.name.lower() == lowered]
+            if not matches and lowered.lstrip("#").isdigit():
+                matches = [r for r in self.repos if r.subscription_id == int(lowered.lstrip("#"))]
+        return matches
+
     def resolve(self, ref: str | None) -> RepoScope:
         """The repository ``ref`` names (``owner/name``, ``name``, a GitHub URL or a
         subscription id); with one repository, ``ref`` may be omitted."""
@@ -82,14 +95,7 @@ class ChatScope:
             if len(self.repos) == 1:
                 return self.repos[0]
             raise OutOfScopeError(f"say which repository: {', '.join(self.names)}")
-        if url := _URL.match(text):
-            text = f"{url.group(1)}/{url.group(2).removesuffix('.git')}"
-        lowered = text.lower().removesuffix(".git")
-        matches = [r for r in self.repos if r.full_name.lower() == lowered]
-        if not matches and "/" not in lowered:
-            matches = [r for r in self.repos if r.name.lower() == lowered]
-            if not matches and lowered.lstrip("#").isdigit():
-                matches = [r for r in self.repos if r.subscription_id == int(lowered.lstrip("#"))]
+        matches = self.matching(text)
         if len(matches) == 1:
             return matches[0]
         if len(matches) > 1:

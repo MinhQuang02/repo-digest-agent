@@ -29,6 +29,10 @@ changes, and force-pushes that rewrote history.
   the digests, the code at the last sync, history, issues and pull requests. Admins
   manage the group's subscriptions with commands (`/subscribe`, `/schedule`, …).
   Each group sees only its own repositories, enforced below the model.
+- **An admin group.** The chat that receives the operator notices follows every group
+  (subscriptions, today's digests, jobs, question statistics, health) and changes the
+  configuration and any group's subscriptions with its own commands; credentials stay
+  out of Telegram.
 
 ## Architecture
 

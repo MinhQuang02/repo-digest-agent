@@ -10,16 +10,18 @@ reads ``ChatConfig`` through the ``chat_configuration`` view (its ``CHAT_*`` key
 and ``CHAT_CONFIG_KEYS``) and re-reads it every minute.
 """
 
+import re
 from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, create_model
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from repo_digest.scheduler.cron import InvalidScheduleError, Schedule
 from repo_digest.tracking.noise import DEFAULT_CI_GLOBS, DEFAULT_TEST_GLOBS
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
@@ -217,6 +219,80 @@ class ChatConfig(LlmConfig, ApiCredentials):
     @property
     def question_github_token(self) -> SecretStr | None:
         return self.chat_github_token or self.github_token
+
+
+CONFIG_MODELS: dict[str, type[BaseModel]] = {
+    "worker": WorkerConfig,
+    "chat": ChatConfig,
+    "api": ApiConfig,
+}
+KNOWN_KEYS = frozenset(
+    field.upper() for model in CONFIG_MODELS.values() for field in model.model_fields
+)
+# Keys the admin group can neither read nor set (ADR 0020): credentials, the endpoints
+# they are sent to, and who the operators are. The database functions the chat service
+# writes through enforce the same rule.
+PROTECTED_KEY = re.compile(
+    r"(TOKEN|_KEY|PASSWORD|SECRET|_URL)$|^(TELEGRAM_ADMIN_CHAT_ID|API_USERNAME)$"
+)
+# What the worker reads only at startup; it reloads every other key while running.
+WORKER_STARTUP_KEYS = frozenset(
+    {"GITHUB_TOKEN", "GITHUB_CONCURRENCY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_ADMIN_CHAT_ID",
+     "MAX_CONCURRENT_CLONES", "MAX_CONCURRENT_FETCHES"}
+)  # fmt: skip
+
+
+def is_protected(key: str) -> bool:
+    return bool(PROTECTED_KEY.search(key.upper()))
+
+
+def readers(key: str) -> list[str]:
+    """The services that read ``key``: worker, chat, api (the last two through views)."""
+    key = key.upper()
+    visible = {
+        "worker": True,
+        "chat": key.startswith("CHAT_") or key in CHAT_CONFIG_KEYS,
+        "api": key in API_CONFIG_KEYS,
+    }
+    return [
+        service
+        for service, model in CONFIG_MODELS.items()
+        if key.lower() in model.model_fields and visible[service]
+    ]
+
+
+def default_of(key: str) -> object:
+    """The value a key has when the configuration table has no row for it."""
+    name = key.lower()
+    for model in CONFIG_MODELS.values():
+        if name in model.model_fields:
+            return model.model_fields[name].get_default(call_default_factory=True)
+    raise ConfigError(f"unknown configuration key {key.upper()}")
+
+
+def check_value(key: str, value: str) -> None:
+    """Raise ``ConfigError`` unless ``value`` is valid for ``key`` in every service that
+    reads it, as ``config_from_rows`` would parse it. The message never shows the value."""
+    name = key.lower()
+    fields = [m.model_fields[name] for m in CONFIG_MODELS.values() if name in m.model_fields]
+    if not fields:
+        raise ConfigError(f"unknown configuration key {key.upper()}")
+    for field in fields:
+        if field.annotation is None:  # every configuration field is annotated
+            continue
+        try:
+            create_model("Value", value=(field.annotation, field)).model_validate({"value": value})
+        except ValidationError as exc:
+            problems = "; ".join(err["msg"] for err in exc.errors(include_input=False))
+            raise ConfigError(f"invalid value for {key.upper()}: {problems}") from None
+    # Schedules are plain strings to the models; the worker and /subscribe parse them.
+    try:
+        if name.endswith("_cron"):
+            Schedule.parse(value, "UTC")
+        elif name.endswith("_timezone"):
+            Schedule.parse("0 0 * * *", value)
+    except InvalidScheduleError as exc:
+        raise ConfigError(f"invalid value for {key.upper()}: {exc}") from None
 
 
 def config_from_rows[T: BaseModel](model: type[T], rows: Mapping[str, str]) -> T:

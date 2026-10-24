@@ -95,6 +95,17 @@ def unknown_repo(repos: Sequence[str]) -> str:
     return f"Nhóm này không theo dõi repo đó. Các repo đang theo dõi: {listed}."
 
 
+def subscription_status(status: str, reason: str | None) -> str:
+    names = {
+        "active": "đang hoạt động",
+        "importing": "đang import",
+        "paused": "tạm dừng",
+        "failed": "import lỗi",
+    }
+    text = names.get(status, status)
+    return f"{text}: {reason}" if reason else text
+
+
 def local_time(at: datetime | None, timezone: str) -> str:
     if at is None:
         return "chưa có"
@@ -150,6 +161,67 @@ MENU = (
     ("retry", "Admin: thử lại import lỗi"),
     ("forget", "Admin: xóa trí nhớ của nhóm"),
 )
+
+
+ADMIN_HELP = """\
+🛡 <b>Nhóm admin</b>: lệnh ở đây áp dụng cho mọi nhóm bot đang phục vụ; thông báo sự cố \
+của worker và chat agent cũng gửi về đây.
+
+<b>Theo dõi</b> (mọi thành viên nhóm admin)
+/groups: các nhóm, số repo, câu hỏi 24 giờ qua
+/subs [chat id]: mọi subscription, hoặc của một nhóm
+/sub &lt;id&gt;: chi tiết một subscription: lịch, đồng bộ, bản tin, job
+/digests: bản tin hôm nay của từng subscription
+/jobs: job đang chạy, đang chờ và lỗi 24 giờ qua
+/chatstats [giờ]: hỏi đáp theo nhóm (mặc định 24 giờ)
+/health: GLM, quota GitHub, ổ đĩa, worker, chat
+/config [lọc]: cấu hình đang dùng
+/memory &lt;chat id&gt;: trí nhớ của một nhóm
+
+<b>Điều khiển</b> (admin của nhóm admin)
+/set &lt;KEY&gt; &lt;giá trị&gt;: đổi một cấu hình; /unset &lt;KEY&gt;: về mặc định
+/subscribe &lt;chat id&gt; &lt;link repo&gt; [cron] [múi giờ]: theo dõi repo cho một nhóm
+/unsubscribe &lt;id&gt;: ngừng theo dõi (cần xác nhận)
+/schedule &lt;id&gt; &lt;cron&gt; [múi giờ]: đổi lịch bản tin
+/run, /rebaseline, /retry &lt;id&gt;: chạy bản tin ngay, viết lại guide, thử lại import
+/forget &lt;chat id&gt;: xóa trí nhớ của một nhóm (cần xác nhận)
+
+&lt;id&gt; là số subscription (xem /subs), hoặc <code>owner/name</code> khi chỉ một nhóm \
+theo dõi repo đó. Token, khóa API, URL endpoint và chat id của nhóm admin không xem hay \
+đổi được từ Telegram: dùng <code>make vm-config</code>."""
+
+# The admin group's menu (setMyCommands for that chat only).
+ADMIN_MENU = (
+    ("help", "Lệnh của nhóm admin"),
+    ("groups", "Các nhóm bot phục vụ"),
+    ("subs", "Mọi subscription"),
+    ("sub", "Chi tiết một subscription"),
+    ("digests", "Bản tin hôm nay"),
+    ("jobs", "Job đang chạy, chờ, lỗi"),
+    ("chatstats", "Thống kê hỏi đáp"),
+    ("health", "Sức khỏe hệ thống"),
+    ("config", "Cấu hình đang dùng"),
+    ("set", "Admin: đổi một cấu hình"),
+    ("unset", "Admin: đưa cấu hình về mặc định"),
+    ("subscribe", "Admin: theo dõi repo cho một nhóm"),
+    ("unsubscribe", "Admin: ngừng theo dõi"),
+    ("schedule", "Admin: đổi lịch bản tin"),
+    ("run", "Admin: chạy bản tin ngay"),
+    ("rebaseline", "Admin: viết lại guide dự án"),
+    ("retry", "Admin: thử lại import lỗi"),
+    ("forget", "Admin: xóa trí nhớ của một nhóm"),
+)
+
+
+def admin_question_hint() -> str:
+    return (
+        "Đây là nhóm admin: mình không trả lời câu hỏi tự do ở đây vì nhóm không theo dõi "
+        "repo nào. Gõ /help để xem các lệnh theo dõi và điều khiển mọi nhóm."
+    )
+
+
+def not_group_admin() -> str:
+    return "Lệnh này chỉ admin của nhóm admin dùng được."
 
 
 def admin_chat_failure(kind: str, chat_id: int, detail: str) -> str:

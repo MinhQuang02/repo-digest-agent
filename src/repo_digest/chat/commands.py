@@ -46,6 +46,8 @@ class Reply:
 
 
 class Commands:
+    writes = WRITE_COMMANDS
+
     def __init__(self, runtime: ChatRuntime, bot_username: str) -> None:
         self.runtime = runtime
         self.bot = bot_username
@@ -59,24 +61,34 @@ class Commands:
         )
         if handler is None:
             return self._help()
-        if name in WRITE_COMMANDS and not await self.is_admin(message):
-            return messages.not_admin()
+        if name in self.writes and not await self.is_admin(message):
+            return self._not_admin()
         try:
             args = shlex.split(message.args)
         except ValueError:
             args = message.args.split()
-        async with scoped(self.runtime.sessions, message.chat_id) as session:
-            scope = await build_scope(session, message.chat_id)
+        scope = await self._scope(message)
         try:
             return await handler(message, scope, args)
-        except OutOfScopeError:
-            return messages.unknown_repo(scope.names)
+        except OutOfScopeError as exc:
+            return self._out_of_scope(scope, exc)
         except ApiUnavailableError as exc:
             log.warning("chat.api_unavailable", chat_id=message.chat_id, error=str(exc))
             await self.runtime.notes.note(
                 "api", telegram_messages.admin_note(f"chat: lệnh quản lý lỗi ({exc})")
             )
             return "⚠️ Không gọi được API quản lý lúc này; bạn thử lại sau ít phút nhé."
+
+    async def _scope(self, message: Addressed) -> ChatScope:
+        """The subscriptions a command may touch: the group's own."""
+        async with scoped(self.runtime.sessions, message.chat_id) as session:
+            return await build_scope(session, message.chat_id)
+
+    def _out_of_scope(self, scope: ChatScope, exc: OutOfScopeError) -> str:
+        return messages.unknown_repo(scope.names)
+
+    def _not_admin(self) -> str:
+        return messages.not_admin()
 
     async def is_admin(self, message: Addressed) -> bool:
         if message.sender.anonymous_admin:
@@ -184,6 +196,10 @@ class Commands:
     async def _cmd_subscribe(self, message: Addressed, scope: ChatScope, args: list[str]) -> str:
         if not args:
             return "Cú pháp: <code>/subscribe &lt;link repo&gt; [cron] [múi giờ]</code>"
+        return await self._subscribe(scope.chat_id, message.thread_id, args)
+
+    async def _subscribe(self, chat_id: int, thread_id: int | None, args: list[str]) -> str:
+        """``POST /subscriptions`` for ``chat_id``: ``args`` is the URL, then cron and zone."""
         config = self.runtime.settings
         repo_url, rest = args[0], args[1:]
         timezone = config.chat_default_timezone
@@ -198,8 +214,8 @@ class Commands:
             "repo_url": repo_url,
             "cron": cron,
             "timezone": timezone,
-            "telegram_chat_id": scope.chat_id,
-            "telegram_thread_id": message.thread_id,
+            "telegram_chat_id": chat_id,
+            "telegram_thread_id": thread_id,
         }
         status, data = await self.runtime.api.request("POST", "/subscriptions", body)
         if status == 200:
@@ -276,14 +292,7 @@ class Commands:
 
 
 def _status(repo: RepoScope) -> str:
-    names = {
-        "active": "đang hoạt động",
-        "importing": "đang import",
-        "paused": "tạm dừng",
-        "failed": "import lỗi",
-    }
-    text = names.get(repo.status, repo.status)
-    return f"{text}: {repo.status_reason}" if repo.status_reason else text
+    return messages.subscription_status(repo.status, repo.status_reason)
 
 
 def _failed(status: int, data: Any) -> str:

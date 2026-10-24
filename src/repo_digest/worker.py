@@ -3,10 +3,14 @@
 The worker owns the scheduler, every job (import, sync, digest, rebaseline) and
 every outbound integration. One loop plans work from the schedules (digests on
 cron, periodic syncs), claims due jobs up to a concurrency limit, and reports
-system problems and a daily heartbeat to the admin channel.
+system problems and a daily heartbeat to the admin channel. When the configuration
+table changes (the admin group's /set, ADR 0020), the loop reloads it: jobs started
+afterwards use the new values; ``WORKER_STARTUP_KEYS`` wait for a restart, and an
+invalid configuration is reported and ignored.
 """
 
 import asyncio
+import dataclasses
 import os
 import shutil
 import signal
@@ -19,7 +23,12 @@ import structlog
 from sqlalchemy import func, select
 
 from repo_digest import __version__
-from repo_digest.config import get_settings, load_worker_config
+from repo_digest.config import (
+    WORKER_STARTUP_KEYS,
+    ConfigError,
+    get_settings,
+    load_worker_config,
+)
 from repo_digest.github.client import GitHubClient
 from repo_digest.gitmirror.mirror import GitLimits
 from repo_digest.jobs.handlers import Outcome, Services, handle, on_final_failure
@@ -27,10 +36,18 @@ from repo_digest.jobs.live import GRACE_SECONDS, MARKER
 from repo_digest.logs import configure_logging
 from repo_digest.sandbox.client import SandboxClient
 from repo_digest.scheduler import queue
-from repo_digest.scheduler.cron import Schedule
+from repo_digest.scheduler.cron import InvalidScheduleError, Schedule
 from repo_digest.scheduler.planner import plan_digests, plan_syncs
 from repo_digest.storage.db import create_engine, session_factory
-from repo_digest.storage.models import Job, JobKind, JobState, Run, RunResult, Subscription
+from repo_digest.storage.models import (
+    Configuration,
+    Job,
+    JobKind,
+    JobState,
+    Run,
+    RunResult,
+    Subscription,
+)
 from repo_digest.telegram import messages
 from repo_digest.telegram.admin import AdminNotifier
 from repo_digest.telegram.client import TelegramClient
@@ -52,6 +69,8 @@ class Worker:
         self.wake = asyncio.Event()
         self.next_sweep = services.clock()
         self.orphans: set[Path] = set()
+        # Rows and last change of the configuration table; None until the first tick.
+        self.config_mark: tuple[int, datetime | None] | None = None
 
     async def run(self, stop: asyncio.Event) -> None:
         await self.recover()
@@ -86,6 +105,7 @@ class Worker:
             log.warning("worker.requeued_jobs", job_ids=ids)
 
     async def tick(self) -> None:
+        await self.reload_config()
         now = self.services.clock()
         async with self.services.sessions() as session, session.begin():
             await plan_digests(session, now)
@@ -99,6 +119,61 @@ class Worker:
         if now >= self.next_sweep:
             await self.sweep_data_dirs()
             self.next_sweep = now + self.sync_interval
+
+    async def reload_config(self) -> None:
+        """Pick up configuration edited while the worker runs; running jobs keep theirs."""
+        async with self.services.sessions() as session:
+            rows, changed_at = (
+                await session.execute(select(func.count(), func.max(Configuration.updated_at)))
+            ).one()
+        mark = (int(rows), changed_at)
+        if self.config_mark is None or mark == self.config_mark:
+            self.config_mark = mark  # the first tick: the startup configuration is current
+            return
+        self.config_mark = mark
+        try:
+            async with self.services.sessions() as session:
+                fresh = await load_worker_config(session)
+        except ConfigError as exc:
+            log.warning("worker.config_invalid", error=str(exc))
+            await self.services.admin.notify(
+                messages.admin_note(f"worker: cấu hình mới không dùng được, giữ cấu hình cũ: {exc}")
+            )
+            return
+        old = self.services.config
+        changed = sorted(
+            name.upper()
+            for name in type(old).model_fields
+            if getattr(old, name) != getattr(fresh, name)
+        )
+        if not changed:
+            return
+        heartbeat = self.heartbeat
+        try:
+            if (fresh.heartbeat_cron, fresh.heartbeat_timezone) != (
+                old.heartbeat_cron, old.heartbeat_timezone,
+            ):  # fmt: skip
+                heartbeat = Schedule.parse(fresh.heartbeat_cron, fresh.heartbeat_timezone)
+        except InvalidScheduleError as exc:  # a bad value must never stop the planning
+            log.warning("worker.config_invalid", error=str(exc))
+            await self.services.admin.notify(
+                messages.admin_note(f"worker: HEARTBEAT_* không hợp lệ, giữ cấu hình cũ: {exc}")
+            )
+            return
+        self.services = dataclasses.replace(self.services, config=fresh)
+        self.lease = timedelta(minutes=fresh.job_lease_minutes)
+        self.sync_interval = timedelta(minutes=fresh.sync_interval_minutes)
+        if heartbeat is not self.heartbeat:
+            self.heartbeat = heartbeat
+            self.next_heartbeat = heartbeat.next_after(self.services.clock())
+        later = [key for key in changed if key in WORKER_STARTUP_KEYS]
+        log.info("worker.config_reloaded", keys=changed, needs_restart=later)
+        if later:
+            await self.services.admin.notify(
+                messages.admin_note(
+                    f"worker: {', '.join(later)} chỉ áp dụng sau khi worker khởi động lại"
+                )
+            )
 
     async def sweep_data_dirs(self) -> None:
         """Delete data directories of deleted subscriptions, and stale temporary clones.

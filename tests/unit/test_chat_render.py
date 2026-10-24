@@ -1,7 +1,7 @@
 import re
 
 from repo_digest.chat.agent import answer_problems, wants_detail
-from repo_digest.chat.render import MAX_MESSAGE, LinkPolicy, render_answer, to_plain
+from repo_digest.chat.render import MAX_MESSAGE, LinkPolicy, render_answer, split_lines, to_plain
 
 POLICY = LinkPolicy(("sgl-project/sglang", "pallets/flask"), focus="sgl-project/sglang")
 MENTION = '<a href="tg://user?id=1">Alice</a>,'
@@ -129,3 +129,13 @@ def test_wants_detail() -> None:
     assert wants_detail("Giải thích chi tiết luồng scheduler")
     assert wants_detail("list all open PRs")
     assert not wants_detail("PR #12 làm gì?")
+
+
+def test_long_command_replies_split_between_lines() -> None:
+    lines = [f"• <code>KEY_{i}</code> = {'x' * 90}" for i in range(120)]
+
+    parts = split_lines("\n".join(lines))
+
+    assert len(parts) > 1
+    assert all(len(part) <= MAX_MESSAGE for part in parts)
+    assert "\n".join(parts).split("\n") == lines  # nothing lost, no line cut

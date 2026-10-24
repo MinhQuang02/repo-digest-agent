@@ -1,6 +1,6 @@
 # ADR 0016: Per-chat authorization in two layers
 
-- Status: Accepted
+- Status: Accepted (amended 2026-10-24: the admin group, ADR 0020)
 - Date: 2026-10-16
 
 ## Context
@@ -76,6 +76,16 @@ RLS-scoped subscription row, never from the model.
   model, not against a compromised chat process (which holds the bot token anyway).
 - Enabling RLS on core tables needed permissive policies for the api and read-only
   roles; owners bypass it, so the worker is unaffected.
+
+## Amendment (2026-10-24): the admin group
+
+The admin group (`TELEGRAM_ADMIN_CHAT_ID`) follows every group ([ADR 0020](0020-admin-group-commands.md)).
+Its commands are code-parsed, never agent tools; they read other chats one transaction
+per chat under the same policies, and four more `SECURITY DEFINER` functions list the
+chats (`chat_admin_chats`) and read or write the non-protected configuration
+(`chat_admin_config`, `chat_admin_set_config`, `chat_admin_unset_config`), refusing
+credentials, endpoints and the admin chat id themselves. The rules above stay as they are
+for every other chat and for the agent, everywhere.
 
 ## Alternatives considered
 

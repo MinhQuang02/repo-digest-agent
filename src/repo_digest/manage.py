@@ -36,9 +36,8 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from repo_digest.config import (
-    ChatConfig,
+    KNOWN_KEYS,
     ConfigError,
-    WorkerConfig,
     get_settings,
     load_chat_config,
     load_worker_config,
@@ -55,9 +54,6 @@ from repo_digest.storage.models import (
     SubscriptionStatus,
 )
 
-KNOWN_KEYS = frozenset(
-    field.upper() for model in (WorkerConfig, ChatConfig) for field in model.model_fields
-)
 _ROLE_NAME = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 API_GROUP = "digest_api"
 READONLY_GROUP = "digest_readonly"
