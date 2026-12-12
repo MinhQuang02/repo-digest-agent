@@ -13,7 +13,6 @@ import pytest
 
 ROOT = Path(__file__).parents[2]
 IMAGE = "ghcr.io/owner/repo-digest-agent:sha-" + "a" * 40
-TOKEN = "ghs_registry-token"
 BASH = shutil.which("bash")
 
 pytestmark = pytest.mark.skipif(BASH is None or sys.platform == "win32", reason="needs bash")
@@ -104,21 +103,11 @@ def test_builds_the_image_on_the_vm_by_default(deploy: Deploy) -> None:
     assert "docker tag" not in start
 
 
-def test_runs_a_published_image_pulled_with_a_short_login(deploy: Deploy) -> None:
-    run = deploy(
-        DEPLOY_IMAGE=IMAGE,
-        DEPLOY_REGISTRY_USER="alice",
-        DEPLOY_REGISTRY_TOKEN=TOKEN,
-        DEPLOY_SERVICES="migrate chat",
-    )
+def test_runs_a_published_image(deploy: Deploy) -> None:
+    run = deploy(DEPLOY_IMAGE=IMAGE, DEPLOY_SERVICES="migrate chat")
 
     assert run.code == 0, run.output
-    pull = run.call_with("--password-stdin")
-    assert "sudo docker login 'ghcr.io' -u 'alice' --password-stdin" in pull["args"][-1]
-    assert f"sudo docker pull -q '{IMAGE}'" in pull["args"][-1]
-    assert "sudo docker logout 'ghcr.io'" in pull["args"][-1]
-    assert pull["stdin"] == TOKEN
-    assert all(TOKEN not in arg for call in run.calls for arg in call["args"])
+    pull = run.call_with(f"sudo docker pull -q '{IMAGE}'")
     # Nothing changes on the VM before the pull succeeded.
     assert run.calls.index(pull) < run.tools().index("rsync")
     start = run.remote()[-1]
@@ -126,14 +115,6 @@ def test_runs_a_published_image_pulled_with_a_short_login(deploy: Deploy) -> Non
     assert f"sudo docker rmi '{IMAGE}'" in start
     assert "up -d --no-build --remove-orphans migrate chat" in start
     assert "image prune -f" in start
-
-
-def test_pulls_without_a_login_when_no_token_is_given(deploy: Deploy) -> None:
-    run = deploy(DEPLOY_IMAGE=IMAGE)
-
-    assert run.code == 0, run.output
-    assert f"sudo docker pull -q '{IMAGE}'" in run.remote()
-    assert not any("docker login" in command for command in run.remote())
 
 
 def test_counts_running_jobs_when_postgres_runs(deploy: Deploy) -> None:
@@ -168,8 +149,6 @@ def test_force_skips_the_job_check(deploy: Deploy) -> None:
     [
         ({"DEPLOY_SERVICES": "chat; reboot"}, "invalid DEPLOY_SERVICES"),
         ({"DEPLOY_IMAGE": "ghcr.io/x/y:z' && reboot '"}, "invalid DEPLOY_IMAGE"),
-        ({"DEPLOY_IMAGE": IMAGE, "DEPLOY_REGISTRY_USER": "a'b"}, "invalid DEPLOY_REGISTRY_USER"),
-        ({"DEPLOY_REGISTRY_TOKEN": TOKEN}, "needs DEPLOY_IMAGE and DEPLOY_REGISTRY_USER"),
         ({"DEPLOY_ROOT": "/srv"}, "DEPLOY_ROOT must be an absolute path"),
     ],
 )

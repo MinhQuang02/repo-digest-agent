@@ -1,8 +1,9 @@
-# Production stack on the VM (see docs/deployment.md). Variables come from
-# /srv/repo-digest/.env through `docker compose --env-file`:
+# The whole stack (see docs/deployment.md): on the VM, with variables from
+# /srv/repo-digest/.env through `docker compose --env-file`, or anywhere with the
+# published image and a .env made from compose.env.example. Variables:
 #   POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB, API_DATABASE_PASSWORD (URL-safe),
 #   CHAT_DATABASE_PASSWORD (URL-safe; the chat service's role, ADR 0016),
-#   optional: READONLY_DATABASE_PASSWORD, DATA_ROOT, API_BIND, API_PORT,
+#   optional: APP_IMAGE, READONLY_DATABASE_PASSWORD, DATA_ROOT, API_BIND, API_PORT,
 #   POSTGRES_HOST_PORT, LOG_LEVEL.
 name: repo-digest
 
@@ -10,8 +11,10 @@ x-app: &app
   build:
     context: .
     dockerfile: docker/app.Dockerfile
-  # Built here by `make deploy`, or the image CI published, tagged so by scripts/deploy.sh.
-  image: repo-digest:latest
+  # APP_IMAGE=ghcr.io/<owner>/<repo>:<tag> pulls the published image instead of
+  # building. The VM leaves it unset: `make deploy` builds this tag, or gives it to
+  # the image it pulled (scripts/deploy.sh).
+  image: ${APP_IMAGE:-repo-digest:latest}
   restart: unless-stopped
   logging:
     driver: json-file

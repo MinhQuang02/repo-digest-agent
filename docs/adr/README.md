@@ -27,4 +27,5 @@ and the old record's status is updated to point at it.
 | [0018](0018-digests-first-guide-updates-last.md) | Digests first, guide updates last | Accepted |
 | [0019](0019-http-basic-auth-for-the-api.md) | HTTP basic authentication for the api | Accepted |
 | [0020](0020-admin-group-commands.md) | The admin group follows and configures every group | Accepted |
-| [0021](0021-ci-images-on-ghcr-and-manual-deploys.md) | CI publishes images to GHCR, deploys pull them by hand | Accepted |
+| [0021](0021-ci-images-on-ghcr-and-manual-deploys.md) | CI publishes images to GHCR, deploys pull them by hand | Superseded by [0022](0022-public-image-without-deploys-from-ci.md) |
+| [0022](0022-public-image-without-deploys-from-ci.md) | A public image on GHCR, no deploys from CI | Accepted |

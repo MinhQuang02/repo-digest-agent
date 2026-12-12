@@ -898,7 +898,8 @@ tests/         unit/, integration/ (Postgres, fake GitHub and Telegram), agents.
 docker/        app image (api, worker, chat, sandbox)
 docs/          architecture.md, deployment.md, p0-report.md, adr/
 scripts/       deploy.sh, vm-set-config.sh, p0/ (the P0 measurement scripts)
-.github/       workflows/: ci.yml (checks, image to GHCR), deploy.yml (manual deploy)
+.github/       workflows/ci.yml: checks, the public image on GHCR
+compose.yaml   the stack (VM, or anyone with APP_IMAGE and compose.env.example)
 ```
 
 ## 17. Roadmap

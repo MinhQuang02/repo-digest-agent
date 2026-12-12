@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Deploy to the VM: sync the working tree over SSH, then restart the Compose
-# project there, either on an image built on the VM or, with DEPLOY_IMAGE, on one
-# that CI published (the Deploy workflow). Settings come from the environment or
-# from an untracked .deploy.env file at the repository root; see docs/deployment.md.
+# project there, either on an image built on the VM or, with DEPLOY_IMAGE, on the
+# public image that CI published. Settings come from the environment or from an
+# untracked .deploy.env file at the repository root; see docs/deployment.md.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -21,10 +21,7 @@ DEPLOY_DOCKER="${DEPLOY_DOCKER:-sudo docker}"
 # Optional subset of services to start, e.g. "postgres migrate" before configuration exists.
 DEPLOY_SERVICES="${DEPLOY_SERVICES:-}"
 # Optional image to run instead of building one on the VM, e.g. ghcr.io/<owner>/<repo>:sha-<commit>.
-# With DEPLOY_REGISTRY_TOKEN the VM logs in for the pull only.
 DEPLOY_IMAGE="${DEPLOY_IMAGE:-}"
-DEPLOY_REGISTRY_USER="${DEPLOY_REGISTRY_USER:-}"
-DEPLOY_REGISTRY_TOKEN="${DEPLOY_REGISTRY_TOKEN:-}"
 # 1 deploys even while a job runs: the worker restart requeues it, as one of its attempts.
 DEPLOY_FORCE="${DEPLOY_FORCE:-}"
 # compose.yaml's image: every compose command on the VM runs this tag.
@@ -44,13 +41,8 @@ app_dir="$DEPLOY_ROOT/app"
 # These values are pasted into the remote shell commands below.
 services_re='^[a-z0-9_ -]*$'
 image_re='^[A-Za-z0-9./:_-]*$'
-user_re='^[][A-Za-z0-9._-]*$'
 [[ "$DEPLOY_SERVICES" =~ $services_re ]] || die "invalid DEPLOY_SERVICES '$DEPLOY_SERVICES'"
 [[ "$DEPLOY_IMAGE" =~ $image_re ]] || die "invalid DEPLOY_IMAGE '$DEPLOY_IMAGE'"
-[[ "$DEPLOY_REGISTRY_USER" =~ $user_re ]] || die "invalid DEPLOY_REGISTRY_USER '$DEPLOY_REGISTRY_USER'"
-if [[ -n "$DEPLOY_REGISTRY_TOKEN" && (-z "$DEPLOY_IMAGE" || -z "$DEPLOY_REGISTRY_USER") ]]; then
-  die "DEPLOY_REGISTRY_TOKEN needs DEPLOY_IMAGE and DEPLOY_REGISTRY_USER"
-fi
 
 if [[ ! -f "$repo_root/compose.yaml" ]]; then
   die "compose.yaml not found: the deployable stack arrives in phase P1"
@@ -85,16 +77,7 @@ fi
 # Pulled before anything changes on the VM, so a failed pull leaves it as it was.
 if [[ -n "$DEPLOY_IMAGE" ]]; then
   echo "==> Pulling $DEPLOY_IMAGE"
-  pull="$DEPLOY_DOCKER pull -q '$DEPLOY_IMAGE'"
-  if [[ -n "$DEPLOY_REGISTRY_TOKEN" ]]; then
-    registry="${DEPLOY_IMAGE%%/*}"
-    # The token travels over stdin and the login ends with the pull.
-    printf '%s' "$DEPLOY_REGISTRY_TOKEN" | remote \
-      "$DEPLOY_DOCKER login '$registry' -u '$DEPLOY_REGISTRY_USER' --password-stdin >/dev/null \
-       && { $pull; status=\$?; $DEPLOY_DOCKER logout '$registry' >/dev/null; exit \$status; }"
-  else
-    remote "$pull"
-  fi
+  remote "$DEPLOY_DOCKER pull -q '$DEPLOY_IMAGE'"
 fi
 
 echo "==> Syncing code to $target:$app_dir"

@@ -1,11 +1,11 @@
 # Deployment
 
-The service runs on a single VM with Docker Compose. Development happens locally
-against its own Compose stack. GitHub Actions checks every change and publishes
-the image of each tested master commit to GHCR; code reaches the VM through
-`scripts/deploy.sh` over SSH, started by hand from the Deploy workflow (which runs
-the published image) or with `make deploy` (which builds on the VM)
-([ADR 0021](adr/0021-ci-images-on-ghcr-and-manual-deploys.md)).
+The project's own instance runs on a single VM with Docker Compose. Development
+happens locally against its own Compose stack. GitHub Actions checks every change and
+publishes a public image of each tested master commit and release to GHCR
+([ADR 0022](adr/0022-public-image-without-deploys-from-ci.md)): anyone can run the
+agent from it ([Running the published image](#running-the-published-image)). Code
+reaches the project's VM through `make deploy` over SSH.
 
 ## Environments
 
@@ -95,62 +95,85 @@ on untrusted networks.
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs on every pull request and every push to master:
-`make lint`, `make typecheck`, `make test`, `uv lock --check` and the hygiene hooks of
+`.github/workflows/ci.yml` runs on every pull request and every push: `make lint`,
+`make typecheck`, `make test`, `uv lock --check` and the hygiene hooks of
 `.pre-commit-config.yaml`; `make test-integration` on the runner's Docker; then the
-app image build. For a master commit whose tests passed, the image is pushed to
-`ghcr.io/<owner>/<repo>:sha-<commit>` (and `:master`). Only those images can be
-deployed by the Deploy workflow.
+app image build for `linux/amd64` and `linux/arm64`. When the tests passed, master
+commits and `v*` tags publish the image to the public package
+`ghcr.io/minhquang02/repo-digest-agent`:
 
-## Deploying
+| Push | Tags |
+|---|---|
+| master | `sha-<full commit>`, `latest`, `master` |
+| tag `vX.Y.Z` | `X.Y.Z`, `X.Y` |
 
-Both ways below run `scripts/deploy.sh`, which:
+A release is a tag: `git tag v0.2.0 && git push origin v0.2.0`. Nothing is deployed
+from CI.
+
+## Running the published image
+
+Anyone can run the agent from the image, without the source. They need Docker with
+Compose v2, about 4 GiB of memory for the containers' limits, and their own
+credentials: a Telegram bot (one process may poll a bot token, so never share one with
+another instance), a GitHub token and an LLM endpoint (see the required keys under
+[Secrets and configuration](#secrets-and-configuration)).
+
+```bash
+mkdir repo-digest && cd repo-digest
+base=https://raw.githubusercontent.com/MinhQuang02/repo-digest-agent/master
+curl -fsSLO "$base/compose.yaml"
+curl -fsSL "$base/compose.env.example" -o .env
+```
+
+1. Fill in `.env`: every password (URL-safe, for example `openssl rand -hex 24`), and
+   `APP_IMAGE` if a fixed tag is wanted instead of `latest`. Compose reads `.env` next
+   to `compose.yaml` by itself, so the commands below need no `--env-file`.
+2. On Linux, create the data directory for the containers' user (uid 10001), or
+   Docker creates the bind mounts as root:
+
+   ```bash
+   mkdir -p state/data/workspaces && sudo chown -R 10001:10001 state/data
+   ```
+
+3. Create the database, its schema and roles, then set the secrets (a hidden prompt
+   for each value) and check them; the api does not start without `API_PASSWORD`:
+
+   ```bash
+   docker compose up -d postgres migrate
+   docker compose run --rm migrate repo-digest-manage set-config TELEGRAM_BOT_TOKEN
+   # … the same for every required key …
+   docker compose run --rm migrate repo-digest-manage check-config
+   ```
+
+4. Start everything and check it:
+
+   ```bash
+   docker compose up -d
+   docker compose ps
+   curl -s http://127.0.0.1:8000/healthz
+   ```
+
+5. Subscribe a Telegram group through the API (see the README's API section, with
+   `-u admin:<API_PASSWORD>`), and read [The chat service](#the-chat-service) about
+   the bot's privacy mode.
+
+**Updating:** with `latest`, or after changing `APP_IMAGE`, run `docker compose pull`
+then `docker compose up -d`. Do it while no job runs (the worker restart requeues a
+running job as one of its attempts), and take `compose.yaml` from the same version
+when it changed (`$base` with the tag in place of `master`).
+
+## Deploying to the project's VM
+
+`make deploy` runs `scripts/deploy.sh`, which:
 
 - refuses while a job is running (`jobs.state = 'running'`, read through `psql` in
   the Postgres container): the worker restart would requeue it as one of its
-  attempts. `DEPLOY_FORCE=1` (the workflow's `force`) deploys anyway;
+  attempts. `DEPLOY_FORCE=1` deploys anyway;
 - syncs the tree to `/srv/repo-digest/app` with `rsync --delete`, excluding secrets,
   keys, virtualenvs, caches and local data (`scripts/deploy.exclude`);
-- runs `docker compose --env-file /srv/repo-digest/.env up -d --remove-orphans` on the
-  VM, for every service or for `DEPLOY_SERVICES`. `migrate` runs on every deploy.
-
-### From GitHub Actions
-
-**Actions → Deploy → Run workflow**, with `ref` (the commit, default `master`; its
-image must exist, so it passed CI on master), `services` (`DEPLOY_SERVICES`, for
-example `migrate chat`; empty starts everything) and `force`. Deploys run one at a
-time. The VM logs in to GHCR with the run's own token for the pull only, gives the
-image the tag `repo-digest:latest` (the one `compose.yaml` runs, so the commands in
-this guide keep working on it) and starts it without building; only the deployed
-image stays on the VM. The commit that runs:
-
-```bash
-sudo docker inspect repo-digest:latest \
-  --format '{{index .Config.Labels "org.opencontainers.image.revision"}}'
-```
-
-One-time setup, in the repository's settings:
-
-1. **Environments → `production`** (the first run creates it otherwise): limit its
-   deployment branches to `master`, and add required reviewers if wanted.
-2. **Secrets of that environment:**
-
-   | Secret | Value |
-   |---|---|
-   | `DEPLOY_HOST` | the VM's address |
-   | `DEPLOY_PORT` | its SSH port (optional, default 22) |
-   | `DEPLOY_USER` | the SSH user; it runs `sudo docker` without a password |
-   | `DEPLOY_SSH_KEY` | that user's private key; best a key pair only for deploys |
-   | `DEPLOY_KNOWN_HOSTS` | the VM's host keys, `ssh-keyscan -p <port> <host>` from a trusted network, checked against `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the VM |
-
-3. **SSH from GitHub:** hosted runners connect from Azure's address ranges (`actions`
-   in `https://api.github.com/meta`), which are wide and change. The VM's SSH port
-   must accept them, with key-only login; otherwise use a runner with a fixed address
-   or a tunnel.
-4. The VM needs outbound HTTPS to `ghcr.io`. Whatever the package's visibility, the
-   run's token can read it.
-
-### From a workstation
+- builds the image on the VM and runs `docker compose --env-file
+  /srv/repo-digest/.env up -d --build --remove-orphans`, for every service or for
+  `DEPLOY_SERVICES`. `migrate` runs on every deploy.
 
 1. Create an untracked `.deploy.env` at the repository root:
 
@@ -163,23 +186,27 @@ One-time setup, in the repository's settings:
    # DEPLOY_DOCKER="sudo docker"
    ```
 
-2. Run `make deploy`: it builds the image on the VM from the synced tree
-   (`up -d --build`). With `DEPLOY_IMAGE=ghcr.io/<owner>/<repo>:sha-<commit>` it runs
-   that published image instead, like the workflow; the VM must then be logged in to
-   GHCR, or set `DEPLOY_REGISTRY_USER` and `DEPLOY_REGISTRY_TOKEN` (a token with
-   `read:packages`) for a login during the pull only.
+2. Run `make deploy`.
 
-### Order and rollback
+**On the published image instead:** `DEPLOY_IMAGE=ghcr.io/minhquang02/repo-digest-agent:sha-<commit>
+make deploy` (any published tag works) pulls that image instead of building, gives it
+the tag `repo-digest:latest` (the one `compose.yaml` runs on the VM, so the commands
+in this guide keep working) and starts it with `--no-build`; only the running image is
+kept. The commit a published image was built from:
 
-On a fresh VM, start with `services` = `postgres migrate` (or
-`DEPLOY_SERVICES="postgres migrate" make deploy`), set the configuration (next
-section), then deploy everything. The same order applies when a deploy introduces a
-required key, such as `API_PASSWORD` for a deployment from before basic
-authentication: the api does not start without it.
+```bash
+sudo docker inspect repo-digest:latest \
+  --format '{{index .Config.Labels "org.opencontainers.image.revision"}}'
+```
 
-Roll back by deploying the previous commit: the Deploy workflow with its SHA, or
-`make deploy` from a checkout of it. Migrations must stay backward compatible for one
-release so that a rollback does not need a downgrade.
+**Order:** on a fresh VM, start with `DEPLOY_SERVICES="postgres migrate" make deploy`,
+set the configuration (next section), then run `make deploy` for everything. The same
+order applies when a deploy introduces a required key, such as `API_PASSWORD` for a
+deployment from before basic authentication: the api does not start without it.
+
+**Rollback:** deploy the previous commit, with `make deploy` from a checkout of it or
+with `DEPLOY_IMAGE=…:sha-<previous commit>`. Migrations must stay backward compatible
+for one release so that a rollback does not need a downgrade.
 
 ## Secrets and configuration
 

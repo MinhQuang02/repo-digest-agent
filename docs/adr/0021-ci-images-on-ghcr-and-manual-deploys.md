@@ -1,6 +1,6 @@
 # ADR 0021: CI publishes images to GHCR, deploys pull them by hand
 
-- Status: Accepted
+- Status: Superseded by [ADR 0022](0022-public-image-without-deploys-from-ci.md)
 - Date: 2026-12-12
 
 ## Context

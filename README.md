@@ -69,6 +69,25 @@ Read more in [docs/architecture.md](docs/architecture.md), the
 [architecture decision records](docs/adr/README.md) and
 [docs/deployment.md](docs/deployment.md).
 
+## Run with Docker
+
+CI publishes a public image for `linux/amd64` and `linux/arm64`:
+`ghcr.io/minhquang02/repo-digest-agent` (`latest` follows master; `sha-<commit>` and
+release versions are fixed). You need only `compose.yaml` and a `.env`; secrets go into
+the database, not into files:
+
+```bash
+base=https://raw.githubusercontent.com/MinhQuang02/repo-digest-agent/master
+curl -fsSLO "$base/compose.yaml" && curl -fsSL "$base/compose.env.example" -o .env
+# fill in the passwords in .env, then:
+docker compose up -d postgres migrate
+docker compose run --rm migrate repo-digest-manage set-config TELEGRAM_BOT_TOKEN  # and the other keys
+docker compose up -d
+```
+
+The full steps, the required keys and updates are in
+[docs/deployment.md](docs/deployment.md#running-the-published-image).
+
 ## Quickstart (development)
 
 Requirements: Python 3.12, [uv](https://docs.astral.sh/uv/), GNU make, Docker,
