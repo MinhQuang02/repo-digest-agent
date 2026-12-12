@@ -27,7 +27,9 @@ cp .env.example .env  # local bootstrap settings (git-ignored)
 
 A change is ready for review only when `make check` passes. The pre-commit hooks
 run the same tools on staged files, plus basic hygiene checks (private keys,
-large files, trailing whitespace) and a `uv.lock` consistency check.
+large files, trailing whitespace) and a `uv.lock` consistency check. GitHub Actions
+(`.github/workflows/ci.yml`) runs all of them, the integration tests and the image
+build on every pull request.
 
 ## Tests
 

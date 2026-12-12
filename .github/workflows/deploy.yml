@@ -1,0 +1,85 @@
+# Deploys a commit to the VM by hand (ADR 0021): the VM pulls the image that CI
+# published for it, so only commits that passed CI on master can be deployed, and
+# a rollback is a deploy of an older commit. scripts/deploy.sh does the work and
+# refuses while a job runs, unless forced. Setup: docs/deployment.md.
+name: Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit to deploy (SHA, branch or tag); CI must have published its image
+        required: true
+        default: master
+      services:
+        description: Services to start (DEPLOY_SERVICES), e.g. "migrate chat"; empty starts all
+        required: false
+        default: ""
+      force:
+        description: Deploy even while a job runs (the worker restart requeues it as one attempt)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to the VM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: production
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Image of the commit
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}:sha-$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Check that CI published it
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+        run: |
+          if ! docker buildx imagetools inspect "$IMAGE" > /dev/null; then
+            echo "::error::$IMAGE does not exist: CI publishes images only for master commits that passed"
+            exit 1
+          fi
+      - name: SSH key and host key
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          if [[ -z "$DEPLOY_SSH_KEY" || -z "$DEPLOY_KNOWN_HOSTS" ]]; then
+            echo "::error::Set the DEPLOY_SSH_KEY and DEPLOY_KNOWN_HOSTS secrets (docs/deployment.md)"
+            exit 1
+          fi
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          install -m 600 /dev/null "$RUNNER_TEMP/deploy_key"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$RUNNER_TEMP/deploy_key"
+      - name: Deploy
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_KEY: ${{ runner.temp }}/deploy_key
+          DEPLOY_IMAGE: ${{ steps.image.outputs.name }}
+          DEPLOY_REGISTRY_USER: ${{ github.actor }}
+          DEPLOY_REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEPLOY_SERVICES: ${{ inputs.services }}
+          DEPLOY_FORCE: ${{ inputs.force && '1' || '' }}
+        run: ./scripts/deploy.sh
+      - name: Remove the SSH key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/deploy_key"

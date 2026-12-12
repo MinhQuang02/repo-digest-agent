@@ -119,6 +119,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   15 minutes (`/announce cancel` drops it); escaped text with its lines kept, at most
   3,500 characters, forum groups in their digests' topic, failures listed (ADR 0020
   amendment). Commands keep their arguments' line breaks in `Addressed.raw_args`.
+- CI/CD on GitHub Actions (ADR 0021): `ci.yml` runs lint, mypy, unit tests, the
+  lockfile and hygiene checks, the integration tests and the image build on every pull
+  request and push to master, and publishes each tested master commit's image to GHCR
+  as `sha-<commit>`. `deploy.yml` deploys a chosen commit by hand (environment
+  `production`): the VM pulls its image with the run's token, tags it
+  `repo-digest:latest` and starts it without building. `scripts/deploy.sh` gains
+  `DEPLOY_IMAGE` (with `DEPLOY_REGISTRY_USER`/`DEPLOY_REGISTRY_TOKEN`), refuses to
+  deploy while a job runs unless `DEPLOY_FORCE=1`, and rejects settings that would
+  break its remote commands.
 - After the first live day of phase C:
   - HTTP basic authentication on every API endpoint but `/healthz`, documentation
     included (`API_USERNAME`, default `admin`, and `API_PASSWORD` in the

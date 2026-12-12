@@ -84,6 +84,8 @@ select = [
 "src/repo_digest/chat/*.py" = ["RUF001"]
 # Throwaway repositories for tests are built with the git CLI.
 "tests/gitrepo.py" = ["S101", "S603", "S607"]
+# Runs scripts/deploy.sh with bash.
+"tests/unit/test_deploy_script.py" = ["S603"]
 # Survey and spike scripts shell out to git and print reports.
 "scripts/**" = ["S603", "S607", "T201"]
 

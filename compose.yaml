@@ -10,6 +10,7 @@ x-app: &app
   build:
     context: .
     dockerfile: docker/app.Dockerfile
+  # Built here by `make deploy`, or the image CI published, tagged so by scripts/deploy.sh.
   image: repo-digest:latest
   restart: unless-stopped
   logging:

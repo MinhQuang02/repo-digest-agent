@@ -1,15 +1,18 @@
 # Deployment
 
 The service runs on a single VM with Docker Compose. Development happens locally
-against its own Compose stack. Code reaches the VM through `scripts/deploy.sh`
-over SSH: there is no registry and no CI pipeline yet.
+against its own Compose stack. GitHub Actions checks every change and publishes
+the image of each tested master commit to GHCR; code reaches the VM through
+`scripts/deploy.sh` over SSH, started by hand from the Deploy workflow (which runs
+the published image) or with `make deploy` (which builds on the VM)
+([ADR 0021](adr/0021-ci-images-on-ghcr-and-manual-deploys.md)).
 
 ## Environments
 
 | | Local development | VM (production) |
 |---|---|---|
 | Postgres | `compose.dev.yaml` (`make db-up`), published on `127.0.0.1:5432` | `compose.yaml` service, published only on the VM's loopback (`127.0.0.1:5432`) |
-| api, worker, chat | `make run-api`, `make run-worker`, `make run-chat` on the host (uv) | `compose.yaml` services built from `docker/app.Dockerfile` |
+| api, worker, chat | `make run-api`, `make run-worker`, `make run-chat` on the host (uv) | `compose.yaml` services on the app image (`docker/app.Dockerfile`, built by CI or on the VM) |
 | sandbox | `make run-sandbox` (socket `data/sandbox.sock`) | `compose.yaml` service from the app image, `network_mode: none` |
 | Bootstrap settings | `.env` at the repository root (from `.env.example`) | `/srv/repo-digest/.env` (`chmod 600`) |
 | Secrets | `configuration` table in the dev database | `configuration` table on the VM ([ADR 0005](adr/0005-secrets-in-configuration-table.md)) |
@@ -90,7 +93,64 @@ HTTP basic authentication on every endpoint but `/healthz`
 password in clear text, so use TLS in front of it (a reverse proxy) or an SSH tunnel
 on untrusted networks.
 
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every pull request and every push to master:
+`make lint`, `make typecheck`, `make test`, `uv lock --check` and the hygiene hooks of
+`.pre-commit-config.yaml`; `make test-integration` on the runner's Docker; then the
+app image build. For a master commit whose tests passed, the image is pushed to
+`ghcr.io/<owner>/<repo>:sha-<commit>` (and `:master`). Only those images can be
+deployed by the Deploy workflow.
+
 ## Deploying
+
+Both ways below run `scripts/deploy.sh`, which:
+
+- refuses while a job is running (`jobs.state = 'running'`, read through `psql` in
+  the Postgres container): the worker restart would requeue it as one of its
+  attempts. `DEPLOY_FORCE=1` (the workflow's `force`) deploys anyway;
+- syncs the tree to `/srv/repo-digest/app` with `rsync --delete`, excluding secrets,
+  keys, virtualenvs, caches and local data (`scripts/deploy.exclude`);
+- runs `docker compose --env-file /srv/repo-digest/.env up -d --remove-orphans` on the
+  VM, for every service or for `DEPLOY_SERVICES`. `migrate` runs on every deploy.
+
+### From GitHub Actions
+
+**Actions → Deploy → Run workflow**, with `ref` (the commit, default `master`; its
+image must exist, so it passed CI on master), `services` (`DEPLOY_SERVICES`, for
+example `migrate chat`; empty starts everything) and `force`. Deploys run one at a
+time. The VM logs in to GHCR with the run's own token for the pull only, gives the
+image the tag `repo-digest:latest` (the one `compose.yaml` runs, so the commands in
+this guide keep working on it) and starts it without building; only the deployed
+image stays on the VM. The commit that runs:
+
+```bash
+sudo docker inspect repo-digest:latest \
+  --format '{{index .Config.Labels "org.opencontainers.image.revision"}}'
+```
+
+One-time setup, in the repository's settings:
+
+1. **Environments → `production`** (the first run creates it otherwise): limit its
+   deployment branches to `master`, and add required reviewers if wanted.
+2. **Secrets of that environment:**
+
+   | Secret | Value |
+   |---|---|
+   | `DEPLOY_HOST` | the VM's address |
+   | `DEPLOY_PORT` | its SSH port (optional, default 22) |
+   | `DEPLOY_USER` | the SSH user; it runs `sudo docker` without a password |
+   | `DEPLOY_SSH_KEY` | that user's private key; best a key pair only for deploys |
+   | `DEPLOY_KNOWN_HOSTS` | the VM's host keys, `ssh-keyscan -p <port> <host>` from a trusted network, checked against `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the VM |
+
+3. **SSH from GitHub:** hosted runners connect from Azure's address ranges (`actions`
+   in `https://api.github.com/meta`), which are wide and change. The VM's SSH port
+   must accept them, with key-only login; otherwise use a runner with a fixed address
+   or a tunnel.
+4. The VM needs outbound HTTPS to `ghcr.io`. Whatever the package's visibility, the
+   run's token can read it.
+
+### From a workstation
 
 1. Create an untracked `.deploy.env` at the repository root:
 
@@ -99,25 +159,27 @@ on untrusted networks.
    DEPLOY_PORT=<ssh port>
    DEPLOY_USER=<ssh user>
    DEPLOY_KEY=./<key file>.pem
-   # Optional: DEPLOY_ROOT=/srv/repo-digest, DEPLOY_COMPOSE="sudo docker compose"
+   # Optional: DEPLOY_ROOT=/srv/repo-digest, DEPLOY_COMPOSE="sudo docker compose",
+   # DEPLOY_DOCKER="sudo docker"
    ```
 
-2. Run `make deploy`. The script:
-   - syncs the working tree to `/srv/repo-digest/app` with `rsync --delete`,
-     excluding secrets, keys, virtualenvs, caches and local data
-     (`scripts/deploy.exclude`);
-   - runs `docker compose --env-file /srv/repo-digest/.env up -d --build
-     --remove-orphans` on the VM. Images are built on the VM, and `migrate` runs on
-     every deploy.
+2. Run `make deploy`: it builds the image on the VM from the synced tree
+   (`up -d --build`). With `DEPLOY_IMAGE=ghcr.io/<owner>/<repo>:sha-<commit>` it runs
+   that published image instead, like the workflow; the VM must then be logged in to
+   GHCR, or set `DEPLOY_REGISTRY_USER` and `DEPLOY_REGISTRY_TOKEN` (a token with
+   `read:packages`) for a login during the pull only.
 
-   On a fresh VM, start with `DEPLOY_SERVICES="postgres migrate" make deploy`,
-   set the configuration (next section), then run `make deploy` for everything.
-   The same order applies when a deploy introduces a required key, such as
-   `API_PASSWORD` for a deployment from before basic authentication: the api does
-   not start without it.
-3. Roll back by checking out the previous commit locally and running
-   `make deploy` again. Migrations must stay backward compatible for one release
-   so that a rollback does not need a downgrade.
+### Order and rollback
+
+On a fresh VM, start with `services` = `postgres migrate` (or
+`DEPLOY_SERVICES="postgres migrate" make deploy`), set the configuration (next
+section), then deploy everything. The same order applies when a deploy introduces a
+required key, such as `API_PASSWORD` for a deployment from before basic
+authentication: the api does not start without it.
+
+Roll back by deploying the previous commit: the Deploy workflow with its SHA, or
+`make deploy` from a checkout of it. Migrations must stay backward compatible for one
+release so that a rollback does not need a downgrade.
 
 ## Secrets and configuration
 

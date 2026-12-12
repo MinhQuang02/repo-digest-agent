@@ -112,6 +112,11 @@ make deploy             # sync to the VM and restart (reads the untracked .deplo
 make vm-config KEY=NAME # set a configuration value on the VM (value read without echo)
 ```
 
+GitHub Actions (ADR 0021): `.github/workflows/ci.yml` runs these checks and the
+integration tests on every pull request and master push, and publishes each tested
+master commit's image to GHCR (`sha-<commit>`); `deploy.yml` is the manual deploy of
+such an image (Actions → Deploy; inputs `ref`, `services`, `force`).
+
 ## How the tests work
 
 - `tests/agents.py` `ScriptedGuideModel`: a scripted LLM (Pydantic AI
@@ -152,8 +157,9 @@ make vm-config KEY=NAME # set a configuration value on the VM (value read withou
   (`app/` code, `.env` bootstrap settings, `data/` on its own disk). Compose runs
   from `app/` with the bootstrap file: `sudo docker compose --env-file ../.env …`
   (without it every command fails on missing variables).
-- Before `make deploy`, check that no job is running (the worker restart
-  requeues it, which counts as an attempt):
+- `scripts/deploy.sh` (both `make deploy` and the Deploy workflow) refuses while a
+  job is running (the worker restart requeues it, which counts as an attempt) unless
+  `DEPLOY_FORCE=1`; look at queued jobs yourself before a deploy:
   `SELECT id, kind, state FROM jobs WHERE state IN ('queued','running')`.
   A deploy that adds a required key (like `API_PASSWORD`): first
   `DEPLOY_SERVICES="postgres migrate" make deploy`, then `make vm-config`, then
