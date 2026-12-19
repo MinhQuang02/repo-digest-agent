@@ -128,6 +128,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.env` from `compose.env.example`. `scripts/deploy.sh` gains `DEPLOY_IMAGE` (the
   VM runs a published image instead of building), refuses to deploy while a job runs
   unless `DEPLOY_FORCE=1`, and rejects settings that would break its remote commands.
+  The Postgres healthcheck of both Compose files goes over TCP: on a first start with
+  a slow disk, the socket check passed on initdb's temporary server and `migrate`
+  failed when it restarted.
 - After the first live day of phase C:
   - HTTP basic authentication on every API endpoint but `/healthz`, documentation
     included (`API_USERNAME`, default `admin`, and `API_PASSWORD` in the
