@@ -413,6 +413,30 @@ async def test_the_admin_groups_agent_reads_every_group(
     assert [(q.chat_id, q.state) for q in stored][-1] == (ADMIN_CHAT, QuestionState.ANSWERED)
 
 
+async def test_admin_answers_link_only_named_issues(
+    chat: ChatService,
+    chat_model: ScriptedChatModel,
+    telegram: FakeTelegram,
+    clock: Clock,
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    mine, theirs = await two_groups(sessions, clock)
+    chat_model.calls = [("digest_status", {"repo": str(theirs)})]
+    chat_model.answers = [
+        f"#{theirs} pallets/flask chưa tới giờ; bản tin #{mine} của Team A đã gửi. "
+        "Liên quan: pallets/flask#12."
+    ]
+    telegram.mention(ADMIN_CHAT, "sub nào chưa có bản tin?", at=clock())
+    await chat.poll_once(wait=0)
+    await chat.wait_idle()
+
+    answer = str(telegram.edits[-1]["text"])
+    assert '/pallets/flask/issues/12"' in answer
+    assert f'/issues/{theirs}"' not in answer
+    assert f'/issues/{mine}"' not in answer
+    assert f"#{theirs} pallets/flask" in answer
+
+
 async def test_a_member_groups_agent_has_no_admin_tools(
     chat: ChatService,
     chat_model: ScriptedChatModel,

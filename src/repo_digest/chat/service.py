@@ -708,7 +708,9 @@ class ChatService:
         parts = render_answer(
             result.text,
             prefix=messages.mention(asker) + ",",
-            policy=LinkPolicy(scope.names, result.focus),
+            policy=LinkPolicy(
+                scope.names, result.focus, bare_refs=not isinstance(scope, AdminScope)
+            ),
         )
         ids: list[int] = []
         for index, part in enumerate(parts):

@@ -675,7 +675,8 @@ answer is checked: not empty, no HTML, not cut off, within `CHAT_MAX_ANSWER_CHAR
 unless the asker wants detail, and always within three Telegram messages; otherwise
 the agent rewrites it (never cut); an answer that is a tool call written as text
 (GLM's own syntax, seen once the tools are closed) is sent back too. Code renders the markdown subset to Telegram HTML,
-links `#123` and SHAs, and allows links only to the group's repositories. If Telegram
+links `#123` and SHAs (in the admin group only `owner/name#123`: a bare `#7` there is a
+subscription, digest or job), and allows links only to the group's repositories. If Telegram
 refuses the HTML, the text is sent once more as plain text. `CHAT_THINKING_BUDGET`
 is 1024 by default: any budget sends a `thinking` parameter, with which the endpoint
 answers almost without reasoning, about five times faster; 0 leaves GLM's own (long)

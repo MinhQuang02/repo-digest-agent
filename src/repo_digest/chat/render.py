@@ -5,7 +5,8 @@ blocks, bullets, headings and links. Code converts it, escaping everything else,
 so the model never writes markup. Links are allowed only to
 ``https://github.com/<a repository of the group>/…``; any other URL is shown as
 non-clickable code text. ``#123`` and commit SHAs link to the repository the
-question is about. The asker's mention is added by code in front. An answer is
+question is about; in the admin group ``#123`` names a subscription, digest or job,
+so only ``owner/name#123`` links there. The asker's mention is added by code in front. An answer is
 split on paragraph boundaries (never inside a code block) into at most three
 messages.
 """
@@ -39,6 +40,7 @@ _TAG = re.compile(r"<[^>]+>")
 class LinkPolicy:
     repos: tuple[str, ...]  # owner/name of the group's repositories
     focus: str | None = None  # the repository bare #123 and SHAs refer to
+    bare_refs: bool = True  # bare #123 is an issue or pull request (not in the admin group)
 
     def allowed(self, url: str) -> bool:
         if any(c in url for c in "\"'<> "):
@@ -144,7 +146,7 @@ def _token(match: re.Match[str], policy: LinkPolicy) -> str:
         return f"<code>{escape_html(url)}</code>"
     if match.group("ref"):
         named = match.group("ref_repo")
-        repo = policy.repo(named) if named else policy.focus
+        repo = policy.repo(named) if named else policy.focus if policy.bare_refs else None
         if repo is None:
             return escape_html(match.group("ref"))
         url = f"https://github.com/{repo}/issues/{match.group('number')}"

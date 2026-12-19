@@ -140,7 +140,9 @@ async def answer(
     def acceptable(ctx: RunContext[ChatDeps], text: str) -> str:
         problems = answer_problems(
             text,
-            policy=LinkPolicy(ctx.deps.scope.names, ctx.deps.focus),
+            policy=LinkPolicy(
+                ctx.deps.scope.names, ctx.deps.focus, bare_refs=question.admin is None
+            ),
             prefix_chars=question.prefix_chars,
             soft_limit=config.chat_max_answer_chars,
             lenient=ctx.deps.detailed or ctx.deps.length_retries > 0,

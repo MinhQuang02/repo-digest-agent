@@ -73,6 +73,18 @@ def test_without_a_focus_bare_references_stay_text() -> None:
     assert links(html) == []
 
 
+def test_in_the_admin_group_only_named_references_link() -> None:
+    policy = LinkPolicy(("a/b", "c/d"), focus="a/b", bare_refs=False)
+
+    [html] = render_answer("#3 a/b: xem c/d#42 và 1a2b3c4d", prefix="", policy=policy)
+
+    assert links(html) == [
+        "https://github.com/c/d/issues/42",
+        "https://github.com/a/b/commit/1a2b3c4d",
+    ]
+    assert html.startswith("#3 a/b")
+
+
 def test_code_blocks_are_kept_whole_and_escaped() -> None:
     [html] = render_answer(
         "Ví dụ:\n\n```python\nif a < b:\n\n    print('**x**')\n```\nXong.",

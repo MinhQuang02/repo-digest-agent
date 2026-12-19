@@ -150,6 +150,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it (`scripts/smoke-test.sh`) before master commits and tags publish amd64 and arm64
   with an SBOM and provenance; a `v*` tag must match `pyproject.toml` and gets a GitHub
   release; Dependabot proposes weekly updates (actions, Python, base image).
+- Answers in the admin group no longer link a bare `#7` to an issue of the repository
+  they talk about: there it names a subscription, digest or job, so only
+  `owner/name#7` links, and the admin prompt asks for that form. The agent's text
+  stubs work with newer Pydantic AI releases (generic `ToolReturnPart`).
 - After the first live day of phase C:
   - HTTP basic authentication on every API endpoint but `/healthz`, documentation
     included (`API_USERNAME`, default `admin`, and `API_PASSWORD` in the
