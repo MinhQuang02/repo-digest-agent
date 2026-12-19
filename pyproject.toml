@@ -13,17 +13,17 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "alembic>=1.20.0",
+    "alembic>=1.20.1",
     "asyncpg>=0.32.0",
-    "croniter>=6.2.4",
-    "fastapi>=0.143.1",
-    "httpx>=0.28.1",
-    "pydantic>=2.14.1",
-    "pydantic-ai-slim[anthropic,openai]>=2.56.0",
-    "pydantic-settings>=2.16.0",
-    "sqlalchemy[asyncio]>=2.1.4",
+    "croniter>=8.0.0",
+    "fastapi>=0.168.1",
+    "httpx>=0.29.0",
+    "pydantic>=2.14.4",
+    "pydantic-ai-slim[anthropic,openai]>=2.81.0",
+    "pydantic-settings>=2.16.4",
+    "sqlalchemy[asyncio]>=2.1.10",
     "structlog>=26.1.0",
-    "uvicorn[standard]>=0.54.0",
+    "uvicorn[standard]>=0.58.0",
 ]
 
 [project.scripts]
@@ -32,22 +32,22 @@ repo-digest-manage = "repo_digest.manage:main"
 
 [dependency-groups]
 dev = [
-    "mypy>=2.4.0",
+    "mypy>=2.4.1",
     "pre-commit>=4.7.0",
-    "pytest>=9.1.1",
-    "pytest-asyncio>=1.4.0",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",
     "respx>=0.23.1",
     "ripgrep>=15.1.0",  # rg for the sandbox tests (the image installs it with apt)
-    "ruff>=0.17.0",
+    "ruff>=0.17.7",
     "testcontainers[postgres]>=4.15.0",
-    "types-croniter>=6.2.4.20261006",
+    "types-croniter>=7.0.0.20261216",
 ]
 [tool.uv]
 default-groups = ["dev"]
 
 [build-system]
-requires = ["uv_build>=0.12.21,<0.13.0"]
+requires = ["uv_build>=0.13.16,<0.14.0"]
 build-backend = "uv_build"
 
 [tool.ruff]
