@@ -4,5 +4,8 @@
 !README.md
 !LICENSE
 !alembic.ini
+!compose.yaml
+!compose.env.example
+!docker/entrypoint.sh
 !src/
 **/__pycache__/

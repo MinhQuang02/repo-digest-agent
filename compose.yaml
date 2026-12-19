@@ -1,10 +1,13 @@
-# The whole stack (see docs/deployment.md): on the VM, with variables from
-# /srv/repo-digest/.env through `docker compose --env-file`, or anywhere with the
-# published image and a .env made from compose.env.example. Variables:
+# The whole stack (see docs/deployment.md): anywhere with the published image and a
+# .env next to this file (`repo-digest-manage print-env`, or compose.env.example), or on
+# the project's VM with /srv/repo-digest/.env through `docker compose --env-file`.
+# Variables:
 #   POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB, API_DATABASE_PASSWORD (URL-safe),
 #   CHAT_DATABASE_PASSWORD (URL-safe; the chat service's role, ADR 0016),
 #   optional: APP_IMAGE, READONLY_DATABASE_PASSWORD, DATA_ROOT, API_BIND, API_PORT,
 #   POSTGRES_HOST_PORT, LOG_LEVEL.
+# Configuration keys (tokens, the admin chat, the LLM endpoint, tunables) in that .env
+# are written to the database by `migrate` at every start (ADR 0023).
 name: repo-digest
 
 x-app: &app
@@ -42,6 +45,24 @@ services:
       retries: 20
     mem_limit: 512m
 
+  # Gives the data directory to the containers' user (uid 10001): Docker creates a
+  # missing bind-mount source as root. Only the two top directories, never recursively.
+  init:
+    <<: *app
+    restart: "no"
+    user: "0:0"
+    network_mode: none
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE]
+    command:
+      - sh
+      - -c
+      - >-
+        mkdir -p /data/workspaces && { chown 10001:10001 /data /data/workspaces
+        || echo "init: could not give /data to uid 10001" >&2; }
+    volumes:
+      - ${DATA_ROOT:-/srv/repo-digest}/data:/data
+
   migrate:
     <<: *app
     restart: "no"
@@ -51,13 +72,20 @@ services:
       - >-
         alembic upgrade head && repo-digest-manage ensure-api-role
         && repo-digest-manage ensure-chat-role && repo-digest-manage ensure-readonly-role
+        && repo-digest-manage apply-env-config
+    # The configuration keys of .env go to the database here (ADR 0023); no other
+    # service gets the file, so each keeps reading only its own keys.
+    env_file:
+      - path: .env
+        required: false
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       API_DATABASE_PASSWORD: ${API_DATABASE_PASSWORD:?}
-      CHAT_DATABASE_PASSWORD: ${CHAT_DATABASE_PASSWORD:-}
+      CHAT_DATABASE_PASSWORD: ${CHAT_DATABASE_PASSWORD:?}
       READONLY_DATABASE_PASSWORD: ${READONLY_DATABASE_PASSWORD:-}
       LOG_FORMAT: json
     depends_on:
+      init: {condition: service_completed_successfully}
       postgres: {condition: service_healthy}
 
   api:
@@ -106,7 +134,7 @@ services:
     <<: *app
     command: ["python", "-m", "repo_digest.chat"]
     environment:
-      DATABASE_URL: postgresql+asyncpg://repo_digest_chat:${CHAT_DATABASE_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      DATABASE_URL: postgresql+asyncpg://repo_digest_chat:${CHAT_DATABASE_PASSWORD:?}@postgres:5432/${POSTGRES_DB}
       DATA_DIR: /data
       SANDBOX_SOCKET: /run/sandbox/sandbox.sock
       CHAT_API_URL: http://api:8000
@@ -143,6 +171,8 @@ services:
     volumes:
       - ${DATA_ROOT:-/srv/repo-digest}/data/workspaces:/workspaces:ro
       - sandbox-socket:/run/sandbox
+    depends_on:
+      init: {condition: service_completed_successfully}
 
 volumes:
   sandbox-socket: {}

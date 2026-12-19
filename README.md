@@ -5,10 +5,11 @@ cron schedule, posts a Vietnamese digest of the technical changes on the default
 branch to a Telegram chat: notable pull requests, releases and tags, breaking
 changes, and force-pushes that rewrote history.
 
-> **Status:** pre-alpha. Phases P0–P3 are done and P4 (digests) is in its live
-> evaluation: subscriptions get their daily Vietnamese digest, and the project
-> guide is updated after each one. The chat agent (phase C) is deployed and
-> evaluated together with P4 (see the [roadmap](docs/architecture.md#17-roadmap)).
+> **Status:** pre-alpha. Phases P0–P4 (daily Vietnamese digests, with the project
+> guide updated after each one) and the chat agent (phase C) are built and ran live
+> from October 2026; P5 (operations, evaluation set) is next on the
+> [roadmap](docs/architecture.md#17-roadmap). The project is self-hostable from the
+> published image.
 
 ## Features
 
@@ -73,19 +74,21 @@ Read more in [docs/architecture.md](docs/architecture.md), the
 
 CI publishes a public image for `linux/amd64` and `linux/arm64`:
 `ghcr.io/minhquang02/repo-digest-agent` (`latest` follows master; `sha-<commit>` and
-release versions are fixed). You need only `compose.yaml` and a `.env`; secrets go into
-the database, not into files:
+release versions are fixed). The image prints the two files that run it; the
+configuration keys go into `.env`, and the stack writes them to its database at every
+start ([ADR 0023](docs/adr/0023-configuration-from-the-environment.md)):
 
 ```bash
-base=https://raw.githubusercontent.com/MinhQuang02/repo-digest-agent/master
-curl -fsSLO "$base/compose.yaml" && curl -fsSL "$base/compose.env.example" -o .env
-# fill in the passwords in .env, then:
-docker compose up -d postgres migrate
-docker compose run --rm migrate repo-digest-manage set-config TELEGRAM_BOT_TOKEN  # and the other keys
+image=ghcr.io/minhquang02/repo-digest-agent:latest
+docker run --rm "$image" print-compose > compose.yaml
+docker run --rm "$image" print-env > .env && chmod 600 .env   # fresh passwords
+# fill in GITHUB_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_ADMIN_CHAT_ID, GLM_BASE_URL and
+# GLM_API_KEY at the end of .env, then:
 docker compose up -d
 ```
 
-The full steps, the required keys and updates are in
+`docker run --rm "$image"` lists the other operator commands. The full steps, updates
+and changing keys are in
 [docs/deployment.md](docs/deployment.md#running-the-published-image).
 
 ## Quickstart (development)
@@ -125,10 +128,12 @@ Credentials and tunables (GitHub token, Telegram bot token and admin chat, LLM
 endpoints and keys, model ids) are stored in the `configuration` table in
 Postgres and loaded at startup
 ([ADR 0005](docs/adr/0005-secrets-in-configuration-table.md)). They are never
-read from files in the repository. Set them with `repo-digest-manage set-config
-KEY` (value from stdin or a hidden prompt), or on the VM with
-`make vm-config KEY=...`; `repo-digest-manage list-config` shows the keys that
-are set, never their values.
+read from files in the repository. With the published stack they come from its `.env`,
+which `migrate` writes to the table at every start
+([ADR 0023](docs/adr/0023-configuration-from-the-environment.md)); otherwise set them
+with `repo-digest-manage set-config KEY` (value from stdin or a hidden prompt), or on
+the VM with `make vm-config KEY=...`. `repo-digest-manage list-config` shows the keys
+that are set, never their values, and `check-config` names the required ones missing.
 
 ## API
 

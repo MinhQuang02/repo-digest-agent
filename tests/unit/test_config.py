@@ -5,13 +5,18 @@ from pydantic import ValidationError
 
 from repo_digest.config import (
     KNOWN_KEYS,
+    REQUIRED_KEYS,
     WORKER_STARTUP_KEYS,
     ConfigError,
+    LlmConfig,
     Settings,
     check_value,
     default_of,
+    env_config,
     is_protected,
+    missing_required,
     readers,
+    require_llm,
 )
 
 DB_URL = "postgresql+asyncpg://digest:s3cr3t-pw@localhost:5432/digest"
@@ -76,7 +81,8 @@ def test_credentials_endpoints_and_operators_are_protected() -> None:
 
     assert protected == {
         "ANTHROPIC_API_KEY", "API_PASSWORD", "API_USERNAME", "CHAT_GITHUB_TOKEN", "GITHUB_TOKEN",
-        "GLM_API_KEY", "GLM_BASE_URL", "TELEGRAM_ADMIN_CHAT_ID", "TELEGRAM_BOT_TOKEN",
+        "GLM_API_KEY", "GLM_BASE_URL", "TELEGRAM_ADMIN_CHAT_ID", "TELEGRAM_API_URL",
+        "TELEGRAM_BOT_TOKEN",
     }  # fmt: skip
     assert not is_protected("GLM_MAX_TOKENS")  # a limit, not a token
     assert is_protected("glm_api_key")
@@ -111,3 +117,50 @@ def test_readers_and_defaults() -> None:
     assert default_of("CHAT_TOOL_BUDGET") == 15
     with pytest.raises(ConfigError, match="unknown configuration key"):
         default_of("NOPE")
+
+
+def test_bot_api_endpoint_must_be_an_http_url() -> None:
+    check_value("TELEGRAM_API_URL", "http://telegram-bot-api:8081")
+    check_value("TELEGRAM_API_URL", "https://bots.example/telegram/")
+    for bad in ("ftp://bots.example", "api.telegram.org", "https://x y", "https://h/?token=1"):
+        with pytest.raises(ConfigError, match="TELEGRAM_API_URL"):
+            check_value("TELEGRAM_API_URL", bad)
+    assert readers("TELEGRAM_API_URL") == ["worker", "chat", "api"]
+    assert "TELEGRAM_API_URL" in WORKER_STARTUP_KEYS
+
+
+def test_environment_keys_are_taken_trimmed_and_checked() -> None:
+    environ = {
+        "TELEGRAM_BOT_TOKEN": " 123:abc \n",
+        "CHAT_TOOL_BUDGET": "7",
+        "GLM_API_KEY": "",  # empty: left alone
+        "chat_enabled": "false",  # names are exact, as in the environment
+        "POSTGRES_PASSWORD": "not a configuration key",
+        "PATH": "/usr/bin",
+    }
+
+    assert env_config(environ) == {"CHAT_TOOL_BUDGET": "7", "TELEGRAM_BOT_TOKEN": "123:abc"}
+
+
+def test_invalid_environment_keys_are_all_named_without_values() -> None:
+    environ = {"CHAT_TOOL_BUDGET": "0", "TELEGRAM_ADMIN_CHAT_ID": "s3cr3t", "GITHUB_TOKEN": "ok"}
+
+    with pytest.raises(ConfigError) as caught:
+        env_config(environ)
+
+    message = str(caught.value)
+    assert "CHAT_TOOL_BUDGET" in message
+    assert "TELEGRAM_ADMIN_CHAT_ID" in message
+    assert "s3cr3t" not in message
+
+
+def test_required_keys_and_the_llm_endpoint() -> None:
+    assert missing_required(["github_token", "TELEGRAM_BOT_TOKEN", "CHAT_TOOL_BUDGET"]) == [
+        "TELEGRAM_ADMIN_CHAT_ID", "API_PASSWORD", "GLM_BASE_URL", "GLM_API_KEY",
+    ]  # fmt: skip
+    assert missing_required(REQUIRED_KEYS) == []
+    with pytest.raises(ConfigError, match="GLM_BASE_URL and GLM_API_KEY are not set"):
+        require_llm(LlmConfig(glm_base_url="https://llm.example"))
+    require_llm(
+        LlmConfig.model_validate({"glm_base_url": "https://llm.example", "glm_api_key": "k"})
+    )

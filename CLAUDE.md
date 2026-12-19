@@ -7,12 +7,11 @@ admins manage the group's subscriptions with commands (the chat agent). Python
 3.12, FastAPI, SQLAlchemy (async) on Postgres, Pydantic AI with GLM 5.3, Docker
 Compose on one VM.
 
-Status (2026-10-22): phases P0–P3 done; P4 (daily digests) is in its 7-day live
-evaluation until about 2026-10-23. Phase C (the chat agent) is built, deployed and
-tuned from live use; it is evaluated together with P4 (criteria in
-`docs/architecture.md` §17), then the project stops for approval before P5
-(operations, evaluation set). The history of every phase and fix is in
-`CHANGELOG.md` under [Unreleased].
+Status (2026-12-19): phases P0–P4 and C (the chat agent) are built and ran live from
+October 2026; P5 (operations, evaluation set) is next. Since 2026-12 the project is open
+source on GitHub and self-hostable from the published image with a `.env` (ADR 0022,
+0023); the next step is new features, agreed with the user before coding. The history
+of every phase and fix is in `CHANGELOG.md` under [Unreleased].
 
 ## Read first, in this order
 
@@ -25,7 +24,7 @@ tuned from live use; it is evaluated together with P4 (criteria in
    especially 0007 (retries, and its "quality first, always deliver" amendment),
    0010, 0011 and 0013 (Pydantic AI, GLM), 0014–0017 (chat service, memory,
    per-chat authorization, live snapshots), 0018 (job order, guide updates as
-   jobs), 0019 (API basic auth).
+   jobs), 0019 (API basic auth), 0022–0023 (public image, configuration from `.env`).
 4. `docs/deployment.md` for anything on the VM (compose services, secrets,
    `run-digest`, database access); `CONTRIBUTING.md` for setup and style.
 
@@ -48,6 +47,8 @@ module's job and rules; read them before changing a module.
 | Job order and slots | `scheduler/queue.py` (`_PRIORITY`, `_QUIET_FIRST`, `claim`), `worker.dispatch` |
 | HTTP API and its docs (`/docs`) | `api/routes/subscriptions.py`, `api/schemas.py`, `api/app.py`; login `api/auth.py` |
 | Settings and their defaults | `config.py` (`WorkerConfig`; values live in the `configuration` table) |
+| Keys from `.env`, startup waits, the image's files | `config.env_config`, `manage.apply_env_config`, `startup.wait_for_config`, `docker/entrypoint.sh`, `compose.yaml` (`init`, `migrate`) |
+| CI and the published image | `.github/workflows/ci.yml`, `scripts/smoke-test.sh`, `docker/app.Dockerfile` |
 | Database schema | `storage/models.py`, plus a new Alembic revision in `storage/migrations/versions/` (chat tables: RLS policies and grants in the revision too) |
 | Chat: polling, intake, queues, answers | `chat/service.py`; which messages count `chat/updates.py` |
 | Chat: prompt, memory, agent run | `chat/prompt.py`, `chat/memory.py`, `chat/agent.py` (answer checks, retries); when compaction runs `service._compaction` |
@@ -78,7 +79,9 @@ module's job and rules; read them before changing a module.
   limit makes an agent give up. Fallbacks happen only from
   `DIGEST_FALLBACK_FROM_ATTEMPT` or on the last attempt, and the digest then says
   what is missing (never "nothing notable" for unanalysed changes).
-- Secrets live only in the `configuration` table; never print, log or commit them.
+- Secrets live only in the `configuration` table (and, for self-hosters, their own
+  untracked `.env`, read only by `migrate`); never print, log or commit them. The image
+  is public: nothing secret may enter it.
 - Chat: the scope comes from the Telegram update, never from text; every tool goes
   through `run_tool` and resolves repositories inside the scope; chat data is read
   only through `chat.db.scoped` (row-level security, one chat per transaction); the
@@ -113,11 +116,12 @@ make vm-config KEY=NAME # set a configuration value on the VM (value read withou
 ```
 
 GitHub Actions (ADR 0022): `.github/workflows/ci.yml` runs these checks and the
-integration tests on every pull request and push, and publishes the public image
+integration tests on every pull request and push, builds the image and smoke-tests it
+(`scripts/smoke-test.sh IMAGE`, also runnable locally), then publishes the public image
 `ghcr.io/minhquang02/repo-digest-agent` (amd64, arm64) for tested master commits
-(`sha-<commit>`, `latest`) and `v*` tags. Nothing deploys from CI; anyone runs the
-image with `compose.yaml` (`APP_IMAGE`) and `compose.env.example`. The image is public:
-nothing secret may enter it.
+(`sha-<commit>`, `latest`) and `v*` tags (which must match `pyproject.toml` and get a
+GitHub release). Nothing deploys from CI; anyone runs the image with the `compose.yaml`
+and `.env` it prints (`print-compose`, `print-env`; ADR 0023).
 
 ## How the tests work
 

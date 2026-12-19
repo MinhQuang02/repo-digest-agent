@@ -2,6 +2,8 @@
 
 - Status: Accepted
 - Date: 2026-10-15
+- Amended by [ADR 0023](0023-configuration-from-the-environment.md) (2026-12-19): keys set
+  in the `.env` of the published stack are written to the table by `migrate` at every start.
 
 ## Context
 

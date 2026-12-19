@@ -216,3 +216,15 @@ async def test_member_status_commands_and_webhook(client: TelegramClient) -> Non
         "action": "typing",
         "message_thread_id": 7,
     }
+
+
+@respx.mock
+async def test_talks_to_a_configured_bot_api_server() -> None:
+    route = respx.post(f"http://bot-api:8081/bot{TOKEN}/getMe").mock(
+        return_value=httpx.Response(200, json={"ok": True, "result": {"id": 42}})
+    )
+    tg = TelegramClient(TOKEN, api_url="http://bot-api:8081/")
+
+    assert await tg.bot_id() == 42
+    assert route.called
+    await tg.aclose()

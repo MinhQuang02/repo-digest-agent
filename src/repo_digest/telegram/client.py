@@ -58,12 +58,13 @@ class TelegramClient:
         self,
         token: str,
         *,
+        api_url: str = API_URL,
         http: httpx.AsyncClient | None = None,
         max_attempts: int = 4,
         max_wait: float = 60.0,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
-        self._base = f"{API_URL}/bot{token}"
+        self._base = f"{api_url.rstrip('/')}/bot{token}"
         self._http = http or httpx.AsyncClient(timeout=30.0)
         self._max_attempts = max_attempts
         self._max_wait = max_wait

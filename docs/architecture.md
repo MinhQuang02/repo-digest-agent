@@ -26,7 +26,7 @@ admins manage its subscriptions with commands (§13).
 | Cost | Guide quality takes priority over cost: no cost ceiling; limits exist only to stop runaway agent loops |
 | GitHub access | git over HTTPS for history, trees and file contents ([ADR 0002](adr/0002-git-mirrors-for-history-and-diffs.md)); REST/GraphQL for repository metadata, activity, pull requests, releases and cross-checks |
 | Security | Internal API behind HTTP basic authentication ([ADR 0019](adr/0019-http-basic-auth-for-the-api.md)); network exposure of the VM (TLS included) is handled by the operator. Everything reached from Telegram is authorized per group, below the model ([ADR 0016](adr/0016-per-chat-authorization.md)). Read-only code tools run in a network-less sandbox ([ADR 0004](adr/0004-persistent-network-less-sandbox-service.md)) |
-| Deployment | One VM, Docker Compose ([deployment.md](deployment.md)) |
+| Deployment | Docker Compose on one machine, from the published image with a `.env` ([ADR 0023](adr/0023-configuration-from-the-environment.md)) or built on the project's VM ([deployment.md](deployment.md)) |
 
 ## 2. Components
 
@@ -475,7 +475,9 @@ through the validating `write_section` tool
   per-call timeouts and output caps
   ([ADR 0004](adr/0004-persistent-network-less-sandbox-service.md)).
 - Credentials live only in the worker (plus the two tokens and the basic-auth login
-  of the api); models never see them, and logs redact credential-like fields.
+  of the api); models never see them, and logs redact credential-like fields. With the
+  published stack they are also in its `.env`, which only the one-off `migrate`
+  container reads ([ADR 0023](adr/0023-configuration-from-the-environment.md)).
 - The HTTP API checks basic-auth credentials on every endpoint but `/healthz`, in
   constant time ([ADR 0019](adr/0019-http-basic-auth-for-the-api.md)).
 - Models have no tool that sends messages, writes files or reaches the network.
@@ -751,7 +753,7 @@ are split between lines into several messages.
 ### 13.7 Configuration
 
 The chat service reads the `chat_configuration` view (its `CHAT_*` keys, the
-Telegram, GitHub and GLM keys and the api login) and re-reads it every minute (at once
+Telegram keys and Bot API endpoint, the GitHub and GLM keys and the api login) and re-reads it every minute (at once
 after the admin group's `/set`); `CHAT_ENABLED=false` stops answering within a minute,
 except the admin group's commands. Keys and defaults: `ChatConfig` in `config.py`. The
 worker reloads its configuration when the table changes (§13.8); the api reads it at
@@ -891,15 +893,19 @@ src/repo_digest/
   storage/     Postgres models, migrations, database setup
   config.py    bootstrap settings and the configuration-table schema
   logs.py      structured logging with redaction
-  manage.py    operator CLI (configuration, roles, run-digest)
+  manage.py    operator CLI (configuration, keys from the environment, roles,
+               run-digest, the files that run the image)
+  startup.py   services wait for a usable configuration instead of exiting
   worker.py    worker entry point: scheduler loop, job execution, sweeps
 tests/         unit/, integration/ (Postgres, fake GitHub and Telegram), agents.py
                (scripted LLMs), gitrepo.py
-docker/        app image (api, worker, chat, sandbox)
+docker/        app image (api, worker, chat, sandbox, init, migrate) and its entrypoint
 docs/          architecture.md, deployment.md, p0-report.md, adr/
-scripts/       deploy.sh, vm-set-config.sh, p0/ (the P0 measurement scripts)
-.github/       workflows/ci.yml: checks, the public image on GHCR
-compose.yaml   the stack (VM, or anyone with APP_IMAGE and compose.env.example)
+scripts/       smoke-test.sh (the image as users run it), deploy.sh, vm-set-config.sh,
+               p0/ (the P0 measurement scripts)
+.github/       workflows/ci.yml: checks, smoke test, the public image on GHCR, releases;
+               dependabot.yml
+compose.yaml   the stack (anyone with the image and a .env, or the VM)
 ```
 
 ## 17. Roadmap

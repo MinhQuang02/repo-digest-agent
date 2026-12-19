@@ -26,6 +26,7 @@ def test_api_config_takes_only_its_keys() -> None:
     assert set(type(config).model_fields) == {
         "github_token",
         "telegram_bot_token",
+        "telegram_api_url",
         "import_model_default",
         "api_username",
         "api_password",

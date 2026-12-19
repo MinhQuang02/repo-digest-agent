@@ -9,8 +9,9 @@ from repo_digest import __version__
 from repo_digest.api.auth import require_credentials
 from repo_digest.api.routes import health, subscriptions
 from repo_digest.api.services import ApiServices
-from repo_digest.config import get_settings, load_api_config
+from repo_digest.config import ApiConfig, get_settings, load_api_config
 from repo_digest.github.client import GitHubClient
+from repo_digest.startup import wait_for_config
 from repo_digest.storage.db import create_engine, session_factory
 from repo_digest.telegram.client import TelegramClient
 
@@ -73,16 +74,23 @@ def create_app(services: ApiServices | None = None) -> FastAPI:
             return
         engine = create_engine(get_settings())
         sessions = session_factory(engine)
-        async with sessions() as session:
-            config = await load_api_config(session)
-        config.required_password()  # no credentials, no api (ADR 0019)
+
+        async def load() -> ApiConfig:
+            async with sessions() as session:
+                config = await load_api_config(session)
+            config.required_password()  # no credentials, no api (ADR 0019)
+            return config
+
+        config = await wait_for_config(load, "api")
         built = ApiServices(
             sessions=sessions,
             github=GitHubClient(
                 config.github_token.get_secret_value(), max_wait=CHECK_MAX_WAIT_SECONDS
             ),
             telegram=TelegramClient(
-                config.telegram_bot_token.get_secret_value(), max_wait=CHECK_MAX_WAIT_SECONDS
+                config.telegram_bot_token.get_secret_value(),
+                api_url=config.telegram_api_url,
+                max_wait=CHECK_MAX_WAIT_SECONDS,
             ),
             config=config,
         )

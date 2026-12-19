@@ -29,6 +29,7 @@ async def test_api_role_sees_only_its_configuration(engine: AsyncEngine, databas
         "IMPORT_MODEL_DEFAULT": "glm",
         "API_USERNAME": "operator",
         "API_PASSWORD": "api-secret",
+        "TELEGRAM_API_URL": "http://bot-api:8081",
         "GLM_API_KEY": "glm-secret",
     }.items():
         await set_config(engine, key, value)
@@ -41,7 +42,7 @@ async def test_api_role_sees_only_its_configuration(engine: AsyncEngine, databas
             rows = (await conn.execute(text("SELECT key FROM api_configuration"))).scalars().all()
             assert sorted(rows) == [
                 "API_PASSWORD", "API_USERNAME", "GITHUB_TOKEN", "IMPORT_MODEL_DEFAULT",
-                "TELEGRAM_BOT_TOKEN",
+                "TELEGRAM_API_URL", "TELEGRAM_BOT_TOKEN",
             ]  # fmt: skip
             with pytest.raises(DBAPIError, match="permission denied"):
                 await conn.execute(text("SELECT value FROM configuration"))

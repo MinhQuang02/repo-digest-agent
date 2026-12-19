@@ -166,6 +166,7 @@ async def test_the_chat_role_reads_only_its_configuration_keys(
 
     for key, value in {
         "TELEGRAM_BOT_TOKEN": "tg",
+        "TELEGRAM_API_URL": "http://bot-api:8081",
         "CHAT_ANSWER_TIMEOUT_SECONDS": "300",
         "GLM_API_KEY": "glm",
         "ANTHROPIC_API_KEY": "secret",
@@ -177,7 +178,7 @@ async def test_the_chat_role_reads_only_its_configuration_keys(
     async with chat_sessions() as session:
         keys = sorted(await session.scalars(text("SELECT key FROM chat_configuration")))
     assert keys == ["API_PASSWORD", "CHAT_ANSWER_TIMEOUT_SECONDS", "GITHUB_TOKEN",
-                    "GLM_API_KEY", "TELEGRAM_BOT_TOKEN"]  # fmt: skip
+                    "GLM_API_KEY", "TELEGRAM_API_URL", "TELEGRAM_BOT_TOKEN"]  # fmt: skip
 
 
 async def test_narrow_functions_for_recovery_retention_and_migration(

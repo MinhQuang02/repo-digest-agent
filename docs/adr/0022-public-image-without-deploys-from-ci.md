@@ -3,6 +3,8 @@
 - Status: Accepted
 - Date: 2026-12-12
 - Supersedes: [ADR 0021](0021-ci-images-on-ghcr-and-manual-deploys.md)
+- Amended by [ADR 0023](0023-configuration-from-the-environment.md) (2026-12-19): the
+  configuration keys go into `.env` instead of `set-config`; CI smoke-tests the image first.
 
 ## Context
 

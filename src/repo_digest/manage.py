@@ -4,6 +4,9 @@
     repo-digest-manage unset-config KEY
     repo-digest-manage list-config        keys and update times only
     repo-digest-manage check-config       validate the worker, api and chat configuration
+    repo-digest-manage apply-env-config   write configuration keys set in the environment
+    repo-digest-manage print-compose      the compose.yaml that runs this image
+    repo-digest-manage print-env          a starter .env with fresh database passwords
     repo-digest-manage ensure-api-role    login role for the api service
     repo-digest-manage ensure-chat-role   login role for the chat service
     repo-digest-manage ensure-readonly-role  login role for browsing the data
@@ -18,6 +21,11 @@ same from READONLY_DATABASE_PASSWORD and READONLY_DATABASE_USER (default
 `ensure-chat-role` does the same from CHAT_DATABASE_PASSWORD and CHAT_DATABASE_USER
 (default `repo_digest_chat`) for `digest_chat` (row-level security, ADR 0016), and
 also skips when no password is set.
+
+`apply-env-config` (run by the `migrate` service at every start, ADR 0023) writes every
+configuration key that is set in its environment, when the table holds another value;
+keys absent from the environment are left as they are. It prints the names of the keys
+it wrote and of the required keys still missing, never a value.
 """
 
 import argparse
@@ -26,9 +34,12 @@ import getpass
 import json
 import os
 import re
+import secrets
 import sys
 import time
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import delete, select, text
@@ -38,9 +49,12 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from repo_digest.config import (
     KNOWN_KEYS,
     ConfigError,
+    env_config,
     get_settings,
     load_chat_config,
     load_worker_config,
+    missing_required,
+    require_llm,
 )
 from repo_digest.scheduler.queue import enqueue
 from repo_digest.storage.db import create_engine, session_factory
@@ -58,6 +72,12 @@ _ROLE_NAME = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 API_GROUP = "digest_api"
 READONLY_GROUP = "digest_readonly"
 CHAT_GROUP = "digest_chat"
+# compose.yaml and compose.env.example: the repository root, which is /app in the image.
+DEPLOY_FILES = Path(__file__).resolve().parents[2]
+# Filled with fresh random values by print-env (URL-safe: they go into database URLs).
+GENERATED_SECRETS = (
+    "POSTGRES_PASSWORD", "API_DATABASE_PASSWORD", "CHAT_DATABASE_PASSWORD", "API_PASSWORD",
+)  # fmt: skip
 
 
 class UsageError(Exception):
@@ -100,6 +120,46 @@ async def list_config(engine: AsyncEngine) -> list[tuple[str, str]]:
             select(Configuration.key, Configuration.updated_at).order_by(Configuration.key)
         )
         return [(key, updated.isoformat(timespec="seconds")) for key, updated in rows]
+
+
+async def apply_env_config(
+    engine: AsyncEngine, environ: Mapping[str, str]
+) -> tuple[list[str], list[str]]:
+    """Write the keys set in ``environ`` whose stored value differs (so an unchanged
+    restart does not make the worker reload); returns the keys written and the required
+    keys still missing."""
+    wanted = env_config(environ)
+    async with engine.begin() as conn:
+        rows = await conn.execute(select(Configuration.key, Configuration.value))
+        stored = {str(key): str(value) for key, value in rows}
+        written = [key for key, value in wanted.items() if stored.get(key) != value]
+        for key in written:
+            stmt = insert(Configuration).values(key=key, value=wanted[key])
+            await conn.execute(
+                stmt.on_conflict_do_update(
+                    index_elements=[Configuration.key],
+                    set_={"value": wanted[key], "updated_at": text("now()")},
+                )
+            )
+    return written, missing_required([*stored, *wanted])
+
+
+def deploy_file(name: str) -> str:
+    path = DEPLOY_FILES / name
+    if not path.is_file():
+        raise UsageError(f"{name} is not part of this installation; take it from the repository")
+    return path.read_text(encoding="utf-8")
+
+
+def starter_env(template: str, token: Callable[[int], str] = secrets.token_hex) -> str:
+    """compose.env.example with fresh values for the passwords it leaves empty."""
+    lines = []
+    for line in template.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and not value and key in GENERATED_SECRETS:
+            line = f"{key}={token(24)}"
+        lines.append(line)
+    return "\n".join(lines) + "\n"
 
 
 async def ensure_login_role(engine: AsyncEngine, name: str, password: str, group: str) -> str:
@@ -225,6 +285,11 @@ def summarize(report: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _run(args: argparse.Namespace) -> str:
+    match args.command:  # no database needed
+        case "print-compose":
+            return deploy_file("compose.yaml").rstrip("\n")
+        case "print-env":
+            return starter_env(deploy_file("compose.env.example")).rstrip("\n")
     engine = create_engine(get_settings())
     try:
         match args.command:
@@ -243,7 +308,20 @@ async def _run(args: argparse.Namespace) -> str:
                     worker = await load_worker_config(session)
                     await load_chat_config(session, view="configuration")
                 worker.required_password()  # the api's (ADR 0019)
+                require_llm(worker)
                 return "configuration OK"
+            case "apply-env-config":
+                written, missing = await apply_env_config(engine, os.environ)
+                lines = [
+                    "configuration from the environment: "
+                    + (", ".join(written) if written else "nothing to change")
+                ]
+                if missing:
+                    lines.append(
+                        "missing required keys: " + ", ".join(missing) + " (set them in .env "
+                        "and run `docker compose up -d` again, or use set-config)"
+                    )
+                return "\n".join(lines)
             case "ensure-api-role":
                 password = os.environ.get("API_DATABASE_PASSWORD", "")
                 if not password:
@@ -283,9 +361,12 @@ def main() -> None:
     for name in (
         "list-config",
         "check-config",
+        "apply-env-config",
         "ensure-api-role",
         "ensure-chat-role",
         "ensure-readonly-role",
+        "print-compose",
+        "print-env",
     ):
         commands.add_parser(name)
     digest = commands.add_parser("run-digest")

@@ -30,7 +30,9 @@ Read this before deploying:
 - **Credentials** (GitHub, Telegram, LLM keys) are stored in the `configuration`
   table of Postgres, loaded at startup, and held only by the services that need
   them. Postgres must never be exposed outside the host, and database backups
-  contain these secrets.
+  contain these secrets. With the published image they are usually written in the
+  stack's `.env` too: keep it readable only by its owner (`chmod 600`) and out of
+  version control and shared backups.
 - **Untrusted repository content** is handled as data. Code tools run in a
   sandbox container without network access or credentials, over read-only
   snapshots. No repository code is executed.

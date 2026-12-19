@@ -26,6 +26,7 @@ from repo_digest import __version__
 from repo_digest.config import (
     WORKER_STARTUP_KEYS,
     ConfigError,
+    WorkerConfig,
     get_settings,
     load_worker_config,
 )
@@ -38,6 +39,7 @@ from repo_digest.sandbox.client import SandboxClient
 from repo_digest.scheduler import queue
 from repo_digest.scheduler.cron import InvalidScheduleError, Schedule
 from repo_digest.scheduler.planner import plan_digests, plan_syncs
+from repo_digest.startup import wait_for_config
 from repo_digest.storage.db import create_engine, session_factory
 from repo_digest.storage.models import (
     Configuration,
@@ -290,14 +292,27 @@ async def _serve() -> None:
     settings = get_settings()
     engine = create_engine(settings)
     sessions = session_factory(engine)
-    async with sessions() as session:
-        config = await load_worker_config(session)
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stop.set)
+
+    async def load() -> WorkerConfig:
+        async with sessions() as session:
+            return await load_worker_config(session)
+
+    config = await wait_for_config(load, "worker", stop=stop)
+    if config is None:
+        await engine.dispose()
+        return
     github = GitHubClient(
         config.github_token.get_secret_value(),
         max_wait=3600,
         concurrency=config.github_concurrency,
     )
-    telegram = TelegramClient(config.telegram_bot_token.get_secret_value())
+    telegram = TelegramClient(
+        config.telegram_bot_token.get_secret_value(), api_url=config.telegram_api_url
+    )
     services = Services(
         sessions=sessions,
         github=github,
@@ -309,10 +324,6 @@ async def _serve() -> None:
         sandbox=SandboxClient(settings.sandbox_socket),
         workspaces_dir=settings.data_dir / "workspaces",
     )
-    stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, stop.set)
     try:
         await Worker(services, f"{socket.gethostname()}-{os.getpid()}").run(stop)
     finally:

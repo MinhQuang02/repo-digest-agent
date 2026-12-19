@@ -131,6 +131,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The Postgres healthcheck of both Compose files goes over TCP: on a first start with
   a slow disk, the socket check passed on initdb's temporary server and `migrate`
   failed when it restarted.
+- Self-hosting from the published image with a `.env` (ADR 0023, amending ADR 0005 and
+  0022): `migrate` writes the configuration keys set in `.env` to the database at every
+  start (`repo-digest-manage apply-env-config`: only changed values, invalid ones fail
+  by name, missing required keys are listed); the image prints `compose.yaml` and a
+  starter `.env` with fresh passwords (`print-compose`, `print-env`) and lists its
+  operator commands by default (an entrypoint runs them by name); a one-off `init`
+  service gives the data directory to the containers' user, so no `chown` by hand;
+  `CHAT_DATABASE_PASSWORD` is required by Compose instead of leaving the chat service
+  unable to log in.
+- The api, the worker and the chat service wait for a usable configuration instead of
+  exiting in a restart loop: a missing or invalid key, a bot token Telegram rejects or
+  an unreachable Telegram is logged once by name (`config.waiting`) and retried every
+  30 seconds. `check-config` also requires `GLM_BASE_URL` and `GLM_API_KEY`.
+- `TELEGRAM_API_URL` (protected; default `https://api.telegram.org`): a local Bot API
+  server, or a stand-in for tests.
+- CI: pull requests build the amd64 image only; every run smoke-tests it as users run
+  it (`scripts/smoke-test.sh`) before master commits and tags publish amd64 and arm64
+  with an SBOM and provenance; a `v*` tag must match `pyproject.toml` and gets a GitHub
+  release; Dependabot proposes weekly updates (actions, Python, base image).
 - After the first live day of phase C:
   - HTTP basic authentication on every API endpoint but `/healthz`, documentation
     included (`API_USERNAME`, default `admin`, and `API_PASSWORD` in the

@@ -1,4 +1,6 @@
-# Image for the api, the worker, the sandbox and the one-off migrate job.
+# Image for the api, the worker, the chat service, the sandbox and the one-off init and
+# migrate jobs. `docker run --rm IMAGE` lists the operator commands; `print-compose` and
+# `print-env` write the files that run it (docs/deployment.md).
 FROM python:3.12-slim
 
 COPY --from=ghcr.io/astral-sh/uv:0.12.21 /uv /uvx /usr/local/bin/
@@ -20,7 +22,8 @@ WORKDIR /app
 COPY pyproject.toml uv.lock README.md LICENSE ./
 RUN uv sync --frozen --no-default-groups --no-install-project
 
-COPY alembic.ini ./
+COPY alembic.ini compose.yaml compose.env.example ./
+COPY --chmod=755 docker/entrypoint.sh /usr/local/bin/repo-digest-entrypoint
 COPY src ./src
 RUN uv sync --frozen --no-default-groups
 
@@ -30,3 +33,5 @@ RUN useradd --system --uid 10001 --home-dir /app app \
 USER app
 
 EXPOSE 8000
+ENTRYPOINT ["repo-digest-entrypoint"]
+CMD ["help"]

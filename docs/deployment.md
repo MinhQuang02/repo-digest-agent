@@ -1,11 +1,13 @@
 # Deployment
 
-The project's own instance runs on a single VM with Docker Compose. Development
-happens locally against its own Compose stack. GitHub Actions checks every change and
-publishes a public image of each tested master commit and release to GHCR
+GitHub Actions checks every change, smoke-tests the app image and publishes a public
+image of each tested master commit and release to GHCR
 ([ADR 0022](adr/0022-public-image-without-deploys-from-ci.md)): anyone can run the
-agent from it ([Running the published image](#running-the-published-image)). Code
-reaches the project's VM through `make deploy` over SSH.
+agent from it with a `.env` of their own
+([Running the published image](#running-the-published-image),
+[ADR 0023](adr/0023-configuration-from-the-environment.md)). The project's own instance
+runs on a single VM with Docker Compose, which code reaches through `make deploy` over
+SSH; development happens locally against its own Compose stack.
 
 ## Environments
 
@@ -80,10 +82,11 @@ API_PORT=8000
 | Service | Published ports | Mounts | Database role | Configuration it can read |
 |---|---|---|---|---|
 | `postgres` | `127.0.0.1:5432` | `postgres/` | owner | |
-| `migrate` | none | none | owner | runs `alembic upgrade head`, `repo-digest-manage ensure-api-role`, `ensure-chat-role` and `ensure-readonly-role`, then exits; api, worker and chat start only after it succeeded |
-| `api` | `${API_BIND}:${API_PORT}` | none | `repo_digest_api` (member of `digest_api`) | `api_configuration` view: `GITHUB_TOKEN`, `TELEGRAM_BOT_TOKEN`, `IMPORT_MODEL_DEFAULT`, `API_USERNAME`, `API_PASSWORD` |
+| `init` | none | `data/` (root, no network) | none | creates `data/workspaces` and gives `data/` and `data/workspaces` to uid 10001, then exits |
+| `migrate` | none | none | owner | runs `alembic upgrade head`, `repo-digest-manage ensure-api-role`, `ensure-chat-role`, `ensure-readonly-role` and `apply-env-config` (the keys of `.env`, ADR 0023), then exits; api, worker and chat start only after it succeeded |
+| `api` | `${API_BIND}:${API_PORT}` | none | `repo_digest_api` (member of `digest_api`) | `api_configuration` view: `GITHUB_TOKEN`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_API_URL`, `IMPORT_MODEL_DEFAULT`, `API_USERNAME`, `API_PASSWORD` |
 | `worker` | none | `data/` read-write, sandbox socket | owner | all of `configuration` |
-| `chat` | none | `data/` read-only, sandbox socket | `repo_digest_chat` (member of `digest_chat`): sees one chat's rows at a time (row-level security, ADR 0016), writes only chat tables | `chat_configuration` view: `CHAT_*`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ADMIN_CHAT_ID`, `GITHUB_TOKEN`, the GLM keys, `API_USERNAME`, `API_PASSWORD`; re-read every minute |
+| `chat` | none | `data/` read-only, sandbox socket | `repo_digest_chat` (member of `digest_chat`): sees one chat's rows at a time (row-level security, ADR 0016), writes only chat tables | `chat_configuration` view: `CHAT_*`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_API_URL`, `TELEGRAM_ADMIN_CHAT_ID`, `GITHUB_TOKEN`, the GLM keys, `API_USERNAME`, `API_PASSWORD`; re-read every minute |
 | `sandbox` | none (`network_mode: none`) | `data/workspaces/` read-only, sandbox socket | none | none: no credentials, read-only root filesystem, all capabilities dropped |
 
 Ports published by Docker bypass host firewalls such as ufw. Restrict exposure
@@ -98,69 +101,78 @@ on untrusted networks.
 `.github/workflows/ci.yml` runs on every pull request and every push: `make lint`,
 `make typecheck`, `make test`, `uv lock --check` and the hygiene hooks of
 `.pre-commit-config.yaml`; `make test-integration` on the runner's Docker; then the
-app image build for `linux/amd64` and `linux/arm64`. When the tests passed, master
-commits and `v*` tags publish the image to the public package
-`ghcr.io/minhquang02/repo-digest-agent`:
+app image is built for `linux/amd64` and smoke-tested as users run it
+(`scripts/smoke-test.sh`: the files the image prints, configuration keys in `.env`,
+`docker compose up`, then `migrate`, the api with its login, `check-config` and every
+long-running service staying up). Once all of that passed, master commits and `v*` tags
+publish the image for `linux/amd64` and `linux/arm64`, with an SBOM and provenance, to
+the public package `ghcr.io/minhquang02/repo-digest-agent`:
 
 | Push | Tags |
 |---|---|
 | master | `sha-<full commit>`, `latest`, `master` |
-| tag `vX.Y.Z` | `X.Y.Z`, `X.Y` |
+| tag `vX.Y.Z` | `X.Y.Z`, `X.Y`, and a GitHub release with generated notes |
 
-A release is a tag: `git tag v0.2.0 && git push origin v0.2.0`. Nothing is deployed
-from CI.
+A release is a tag matching the version in `pyproject.toml` (CI refuses any other):
+`git tag v0.2.0 && git push origin v0.2.0`. Dependabot proposes weekly updates of the
+actions, the Python dependencies and the base image (`.github/dependabot.yml`). Nothing
+is deployed from CI. To smoke-test a local build: `docker build -t repo-digest:dev -f
+docker/app.Dockerfile . && scripts/smoke-test.sh repo-digest:dev`.
 
 ## Running the published image
 
-Anyone can run the agent from the image, without the source. They need Docker with
-Compose v2, about 4 GiB of memory for the containers' limits, and their own
+Anyone can run the agent from the image, without the source
+([ADR 0023](adr/0023-configuration-from-the-environment.md)). They need Docker with
+Compose v2.24 or later, about 4 GiB of memory for the containers' limits, and their own
 credentials: a Telegram bot (one process may poll a bot token, so never share one with
-another instance), a GitHub token and an LLM endpoint (see the required keys under
-[Secrets and configuration](#secrets-and-configuration)).
+another instance), a GitHub token and an LLM endpoint.
 
-```bash
-mkdir repo-digest && cd repo-digest
-base=https://raw.githubusercontent.com/MinhQuang02/repo-digest-agent/master
-curl -fsSLO "$base/compose.yaml"
-curl -fsSL "$base/compose.env.example" -o .env
-```
-
-1. Fill in `.env`: every password (URL-safe, for example `openssl rand -hex 24`), and
-   `APP_IMAGE` if a fixed tag is wanted instead of `latest`. Compose reads `.env` next
-   to `compose.yaml` by itself, so the commands below need no `--env-file`.
-2. On Linux, create the data directory for the containers' user (uid 10001), or
-   Docker creates the bind mounts as root:
+1. Take the two files from the image; `print-env` fills in fresh database and api
+   passwords:
 
    ```bash
-   mkdir -p state/data/workspaces && sudo chown -R 10001:10001 state/data
+   mkdir repo-digest && cd repo-digest
+   image=ghcr.io/minhquang02/repo-digest-agent:latest
+   docker run --rm "$image" print-compose > compose.yaml
+   docker run --rm "$image" print-env > .env && chmod 600 .env
    ```
 
-3. Create the database, its schema and roles, then set the secrets (a hidden prompt
-   for each value) and check them; the api does not start without `API_PASSWORD`:
-
-   ```bash
-   docker compose up -d postgres migrate
-   docker compose run --rm migrate repo-digest-manage set-config TELEGRAM_BOT_TOKEN
-   # … the same for every required key …
-   docker compose run --rm migrate repo-digest-manage check-config
-   ```
-
-4. Start everything and check it:
+2. Fill in the configuration keys at the end of `.env`: `GITHUB_TOKEN`,
+   `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ADMIN_CHAT_ID`, `GLM_BASE_URL`, `GLM_API_KEY` (and
+   `GLM_MODEL_ID` if the endpoint's model is not `z-ai/glm-5.3`). Any other key of
+   `src/repo_digest/config.py` can be added the same way. Pin `APP_IMAGE` to a
+   `sha-<commit>` or release tag if wanted.
+3. Start everything and check it:
 
    ```bash
    docker compose up -d
    docker compose ps
+   docker compose logs migrate          # the keys written, and any required one missing
    curl -s http://127.0.0.1:8000/healthz
    ```
 
-5. Subscribe a Telegram group through the API (see the README's API section, with
-   `-u admin:<API_PASSWORD>`), and read [The chat service](#the-chat-service) about
+   `init` prepares the data directory (`./state` by default), `migrate` creates the
+   schema and the database roles and writes the keys of `.env` to the database, then
+   the api, the worker, the chat service and the sandbox start. A service whose key is
+   missing or rejected (for example a wrong bot token) waits and says so in its log
+   (`config.waiting`); fix `.env` and run `docker compose up -d` again.
+4. Subscribe a Telegram group: add the bot to it, then `/subscribe <repo URL>` there (as
+   a group admin), or use the API (see the README's API section, with
+   `-u admin:<API_PASSWORD from .env>`). Read [The chat service](#the-chat-service) about
    the bot's privacy mode.
+
+**Changing a key:** edit `.env` and run `docker compose up -d`: `migrate` writes the
+keys whose value changed, the chat service picks them up within a minute, the worker at
+its next loop (or after `docker compose restart worker` for the keys it reads only at
+startup, listed under [Secrets and configuration](#secrets-and-configuration)), the api
+after `docker compose restart api`. A key removed from `.env` stays in the database
+until `docker compose run --rm migrate unset-config KEY`. Keys can also be kept out of
+the file and set with `docker compose run --rm migrate set-config KEY` (a hidden prompt).
 
 **Updating:** with `latest`, or after changing `APP_IMAGE`, run `docker compose pull`
 then `docker compose up -d`. Do it while no job runs (the worker restart requeues a
-running job as one of its attempts), and take `compose.yaml` from the same version
-when it changed (`$base` with the tag in place of `master`).
+running job as one of its attempts), and print `compose.yaml` again from the new image
+when it changed.
 
 ## Deploying to the project's VM
 
@@ -231,8 +243,10 @@ sudo docker compose --env-file ../.env restart api   # the api reads it at start
 The chat service re-reads its keys every minute, so `CHAT_*` values (for example
 `CHAT_ANSWER_TIMEOUT_SECONDS` or `CHAT_ENABLED=false`) apply without a restart. The
 worker reloads the table when it changes, except `GITHUB_TOKEN`, `GITHUB_CONCURRENCY`,
-`TELEGRAM_BOT_TOKEN`, `TELEGRAM_ADMIN_CHAT_ID`, `MAX_CONCURRENT_CLONES` and
-`MAX_CONCURRENT_FETCHES`, which need `restart worker` (check first that no job runs).
+`TELEGRAM_BOT_TOKEN`, `TELEGRAM_API_URL`, `TELEGRAM_ADMIN_CHAT_ID`,
+`MAX_CONCURRENT_CLONES` and `MAX_CONCURRENT_FETCHES`, which need `restart worker`
+(check first that no job runs). Anywhere else than the VM, the same keys usually come
+from `.env` ([Running the published image](#running-the-published-image)).
 
 **From the admin group** (ADR 0020): `/config` shows the configuration and `/set KEY
 value` / `/unset KEY` change any key but the protected ones (credentials, endpoint URLs,
@@ -247,7 +261,9 @@ Required: `GITHUB_TOKEN` (fine-grained, public repositories read-only),
 `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ADMIN_CHAT_ID`, `API_PASSWORD` (the api's basic-auth
 password, a long random value; `API_USERNAME` defaults to `admin`), and for guides
 `GLM_BASE_URL` and `GLM_API_KEY` (or `ANTHROPIC_API_KEY` for subscriptions
-importing with Opus). The other keys are optional; see
+importing with Opus); `check-config` names any of them that is missing. Optional:
+`TELEGRAM_API_URL` for a local Bot API server instead of `https://api.telegram.org`.
+The other keys are optional too; see
 `WorkerConfig` in `src/repo_digest/config.py` (collection tunables:
 `MAX_CONCURRENT_CLONES`, `MAX_CONCURRENT_FETCHES`, `MIN_FREE_DISK_MB`,
 `GITHUB_CONCURRENCY`, `NOISE_MAX_FILE_KB`, `CI_GLOBS`, `TEST_GLOBS`; chat keys:

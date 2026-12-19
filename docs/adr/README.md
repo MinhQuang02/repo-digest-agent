@@ -11,7 +11,7 @@ and the old record's status is updated to point at it.
 | [0002](0002-git-mirrors-for-history-and-diffs.md) | Git mirrors for history and diffs | Accepted |
 | [0003](0003-postgres-as-single-state-store.md) | Postgres as the single state store | Accepted |
 | [0004](0004-persistent-network-less-sandbox-service.md) | Persistent network-less sandbox service | Accepted |
-| [0005](0005-secrets-in-configuration-table.md) | Secrets in the `configuration` table | Accepted |
+| [0005](0005-secrets-in-configuration-table.md) | Secrets in the `configuration` table | Accepted (amended by [0023](0023-configuration-from-the-environment.md)) |
 | [0006](0006-cron-at-most-once-per-local-day.md) | Cron: at most once per local day | Accepted |
 | [0007](0007-digest-retries-and-resumable-delivery.md) | Digest retries and resumable delivery | Accepted (amended) |
 | [0008](0008-precompute-diffs-and-prefilter-in-hourly-sync.md) | Precompute diffs and prefilter in the hourly sync | Accepted |
@@ -28,4 +28,5 @@ and the old record's status is updated to point at it.
 | [0019](0019-http-basic-auth-for-the-api.md) | HTTP basic authentication for the api | Accepted |
 | [0020](0020-admin-group-commands.md) | The admin group follows and configures every group | Accepted |
 | [0021](0021-ci-images-on-ghcr-and-manual-deploys.md) | CI publishes images to GHCR, deploys pull them by hand | Superseded by [0022](0022-public-image-without-deploys-from-ci.md) |
-| [0022](0022-public-image-without-deploys-from-ci.md) | A public image on GHCR, no deploys from CI | Accepted |
+| [0022](0022-public-image-without-deploys-from-ci.md) | A public image on GHCR, no deploys from CI | Accepted (amended by [0023](0023-configuration-from-the-environment.md)) |
+| [0023](0023-configuration-from-the-environment.md) | Configuration from the environment, through `migrate` | Accepted |

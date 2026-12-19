@@ -8,10 +8,14 @@ reads them through the ``api_configuration`` view, which exposes only its keys,
 among them the HTTP basic-auth credentials it checks (ADR 0019). The chat service
 reads ``ChatConfig`` through the ``chat_configuration`` view (its ``CHAT_*`` keys
 and ``CHAT_CONFIG_KEYS``) and re-reads it every minute.
+
+Keys can also come from the environment of the one-off ``migrate`` service, which
+writes them to the table at every start (``env_config``, ADR 0023): a published image
+then runs with nothing but a ``.env`` file.
 """
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -30,16 +34,30 @@ LogFormat = Literal["json", "console"]
 # The HTTP API's basic-auth credentials (ADR 0019): the api checks them, the chat
 # service sends them.
 API_AUTH_KEYS = ("API_USERNAME", "API_PASSWORD")
-# Keys the api may read: its two tokens, one non-secret default and its credentials.
-API_CONFIG_KEYS = ("GITHUB_TOKEN", "TELEGRAM_BOT_TOKEN", "IMPORT_MODEL_DEFAULT", *API_AUTH_KEYS)
+# Keys the api may read: its two tokens and the Bot API endpoint, one non-secret
+# default and its credentials.
+API_CONFIG_KEYS = (
+    "GITHUB_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_API_URL", "IMPORT_MODEL_DEFAULT",
+    *API_AUTH_KEYS,
+)  # fmt: skip
 # Keys the chat service may read besides its own CHAT_* keys (ADR 0016): no
 # Anthropic key, since the chat agent uses GLM only.
 CHAT_CONFIG_KEYS = (
-    "TELEGRAM_BOT_TOKEN", "TELEGRAM_ADMIN_CHAT_ID", "GITHUB_TOKEN", "GLM_BASE_URL",
-    "GLM_API_KEY", "GLM_API_FORMAT", "GLM_MODEL_ID", "GLM_REASONING", "GLM_MAX_TOKENS",
-    "AGENT_PLANNING_MAX_TOKENS", "LLM_IDLE_TIMEOUT_SECONDS", "MODEL_PROBE_ATTEMPTS",
-    "MODEL_PROBE_PAUSE_SECONDS", *API_AUTH_KEYS,
+    "TELEGRAM_BOT_TOKEN", "TELEGRAM_API_URL", "TELEGRAM_ADMIN_CHAT_ID", "GITHUB_TOKEN",
+    "GLM_BASE_URL", "GLM_API_KEY", "GLM_API_FORMAT", "GLM_MODEL_ID", "GLM_REASONING",
+    "GLM_MAX_TOKENS", "AGENT_PLANNING_MAX_TOKENS", "LLM_IDLE_TIMEOUT_SECONDS",
+    "MODEL_PROBE_ATTEMPTS", "MODEL_PROBE_PAUSE_SECONDS", *API_AUTH_KEYS,
 )  # fmt: skip
+# What an instance needs before it can do its job; `check-config` and `migrate` name
+# the missing ones. (The services themselves need fewer: the worker starts without an
+# LLM endpoint, but no guide, digest or answer can be written without one.)
+REQUIRED_KEYS = (
+    "GITHUB_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_ADMIN_CHAT_ID", "API_PASSWORD",
+    "GLM_BASE_URL", "GLM_API_KEY",
+)  # fmt: skip
+TELEGRAM_API_URL = "https://api.telegram.org"
+# An http(s) origin with an optional path; the bot token is appended to it.
+_ENDPOINT = r"^https?://[^\s/?#]+(/[^\s?#]*)?$"
 
 
 class Settings(BaseSettings):
@@ -105,6 +123,8 @@ class ApiConfig(ApiCredentials):
 
     github_token: SecretStr
     telegram_bot_token: SecretStr
+    # A local Bot API server (or a stand-in for tests) instead of Telegram's.
+    telegram_api_url: str = Field(default=TELEGRAM_API_URL, pattern=_ENDPOINT)
     import_model_default: Literal["glm", "opus"] = "glm"
 
 
@@ -176,6 +196,7 @@ class ChatConfig(LlmConfig, ApiCredentials):
     the api credentials for the management commands."""
 
     telegram_bot_token: SecretStr
+    telegram_api_url: str = Field(default=TELEGRAM_API_URL, pattern=_ENDPOINT)
     telegram_admin_chat_id: int
     github_token: SecretStr | None = None
     # A token of its own for questions; GITHUB_TOKEN when unset (same account: same quota).
@@ -237,8 +258,8 @@ PROTECTED_KEY = re.compile(
 )
 # What the worker reads only at startup; it reloads every other key while running.
 WORKER_STARTUP_KEYS = frozenset(
-    {"GITHUB_TOKEN", "GITHUB_CONCURRENCY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_ADMIN_CHAT_ID",
-     "MAX_CONCURRENT_CLONES", "MAX_CONCURRENT_FETCHES"}
+    {"GITHUB_TOKEN", "GITHUB_CONCURRENCY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_API_URL",
+     "TELEGRAM_ADMIN_CHAT_ID", "MAX_CONCURRENT_CLONES", "MAX_CONCURRENT_FETCHES"}
 )  # fmt: skip
 
 
@@ -293,6 +314,39 @@ def check_value(key: str, value: str) -> None:
             Schedule.parse("0 0 * * *", value)
     except InvalidScheduleError as exc:
         raise ConfigError(f"invalid value for {key.upper()}: {exc}") from None
+
+
+def env_config(environ: Mapping[str, str]) -> dict[str, str]:
+    """The configuration keys set (non-empty) in ``environ``, each checked as the services
+    read it (ADR 0023). Raises ``ConfigError`` naming every invalid key, never a value."""
+    found = {
+        key: value.strip()
+        for key in sorted(KNOWN_KEYS)
+        if (value := environ.get(key)) is not None and value.strip()
+    }
+    problems = []
+    for key, value in found.items():
+        try:
+            check_value(key, value)
+        except ConfigError as exc:
+            problems.append(str(exc))
+    if problems:
+        raise ConfigError("; ".join(problems))
+    return found
+
+
+def missing_required(keys: Iterable[str]) -> list[str]:
+    present = {key.upper() for key in keys}
+    return [key for key in REQUIRED_KEYS if key not in present]
+
+
+def require_llm(config: LlmConfig) -> None:
+    """Every guide, digest and chat answer needs the GLM endpoint (ADR 0013)."""
+    if not config.glm_base_url or config.glm_api_key is None:
+        raise ConfigError(
+            "GLM_BASE_URL and GLM_API_KEY are not set: guides, digests and chat answers "
+            "need an LLM endpoint"
+        )
 
 
 def config_from_rows[T: BaseModel](model: type[T], rows: Mapping[str, str]) -> T:
