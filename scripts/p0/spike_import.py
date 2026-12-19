@@ -253,10 +253,15 @@ def trim_old_tool_results(
                     f"[earlier output of {part.tool_name} removed to save context "
                     f"({len(part.content)} characters); call the tool again if you need it]"
                 )
-                part = dataclasses.replace(part, content=stub)
+                part = stubbed(part, stub)
             parts.append(part)
         trimmed.append(dataclasses.replace(message, parts=parts))
     return trimmed
+
+
+def stubbed(part: Any, text: str) -> Any:
+    # Untyped: newer Pydantic AI releases make ToolReturnPart generic.
+    return dataclasses.replace(part, content=text)
 
 
 def resolve(root: Path, path: str) -> Path:

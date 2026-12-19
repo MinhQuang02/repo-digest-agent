@@ -182,14 +182,21 @@ def trim_old_tool_results(ctx: RunContext[Any], messages: list[ModelMessage]) ->
                 and not part.content.startswith("[earlier output")
             ):
                 deps.stats.stubbed += 1
-                part = dataclasses.replace(
+                part = stubbed(
                     part,
-                    content=f"[earlier output of {part.tool_name} removed to save context "
+                    f"[earlier output of {part.tool_name} removed to save context "
                     f"({len(part.content)} characters); call the tool again if you need it]",
                 )
             parts.append(part)
         trimmed.append(dataclasses.replace(message, parts=parts))
     return trimmed
+
+
+def stubbed(part: Any, text: str) -> Any:
+    """The tool output ``part`` with ``text`` as its content. Untyped on purpose: newer
+    Pydantic AI releases make ``ToolReturnPart`` generic and add subclasses with
+    structured content, but only text outputs get here."""
+    return dataclasses.replace(part, content=text)
 
 
 def history_chars(messages: list[ModelMessage]) -> int:
