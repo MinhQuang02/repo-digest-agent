@@ -28,8 +28,15 @@ cp .env.example .env  # local bootstrap settings (git-ignored)
 A change is ready for review only when `make check` passes. The pre-commit hooks
 run the same tools on staged files, plus basic hygiene checks (private keys,
 large files, trailing whitespace) and a `uv.lock` consistency check. GitHub Actions
-(`.github/workflows/ci.yml`) runs all of them, the integration tests and the image
-build on every pull request.
+(`.github/workflows/ci.yml`) runs all of them, the integration tests, the image build
+and its smoke test (`scripts/smoke-test.sh`, which starts the image as users run it) on
+every pull request. A change to the image, `compose.yaml` or the startup of a service
+should pass the smoke test locally too:
+
+```bash
+docker build -t repo-digest:dev -f docker/app.Dockerfile .
+scripts/smoke-test.sh repo-digest:dev
+```
 
 ## Tests
 

@@ -1,0 +1,24 @@
+# Weekly update pull requests, grouped per ecosystem; CI checks each one. The uv version
+# is pinned twice (docker/app.Dockerfile and UV_VERSION in ci.yml): update both together.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      python:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /docker
+    schedule:
+      interval: weekly
