@@ -8,7 +8,7 @@
 Every agent run (guide creation, group analysis, digest composition, guide
 update) needs: tool calling over long loops, schema-validated output with
 corrective retries, usage limits, and support for both Claude Opus 5.5 (Anthropic
-API) and GLM 5.3 (GreenNode endpoint, which speaks both the OpenAI and the
+API) and GLM 5.3 (through a gateway that speaks both the OpenAI and the
 Anthropic formats). The brief proposed Pydantic AI, with the Claude Agent SDK as a
 fallback for imports only, and asked P0 to decide with a spike on sglang
 ([P0 report §4](../p0-report.md#4-harness-spike)).

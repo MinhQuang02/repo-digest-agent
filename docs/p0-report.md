@@ -106,8 +106,8 @@ REST calls and 32 GraphQL points.
 
 ## 3. GLM 5.3 endpoint
 
-Probed with `scripts/p0/probe_glm.py` on 2026-10-15. The endpoint (GreenNode
-token plan) lists `z-ai/glm-5.2`, `z-ai/glm-5.3` and
+Probed with `scripts/p0/probe_glm.py` on 2026-10-15. The endpoint (a GLM
+gateway) lists `z-ai/glm-5.2`, `z-ai/glm-5.3` and
 `z-ai/glm-5.3-flash-thirdparty`.
 
 | `z-ai/glm-5.3` | OpenAI format (`/v1/chat/completions`) | Anthropic format (`/v1/messages`) |
@@ -264,7 +264,7 @@ Results (data in `data/p0/guide-glm-run2/`, logs `data/p0/spike-glm-run2*.log`):
   with GLM, streaming, validation through tools and `ModelRetry`, history
   processing, and hooks for per-response logging and per-request retries. The
   Claude Agent SDK fallback is not needed.
-- **GLM 5.3 through the GreenNode endpoint is not reliable enough for import
+- **GLM 5.3 through this gateway is not reliable enough for import
   today**: planning requests run away regardless of the reasoning controls, and
   the backends behind the gateway disagree on supported fields.
 - **Design lessons for P3**: write the guide section by section with validation

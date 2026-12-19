@@ -9,7 +9,7 @@
 The chat agent needs per-group conversation memory that grows over time without
 overflowing the context (R2, R3), learns about each asker (R5), is time-aware (R6),
 gives GLM just enough context and fetches the rest with tools (R7), and keeps
-consecutive questions on the provider's prompt cache (R4). The GreenNode gateway
+consecutive questions on the provider's prompt cache (R4). The GLM gateway
 caches prompt prefixes automatically (about 95 % hits measured in P0 and P3), so
 what matters is a byte-stable prefix.
 

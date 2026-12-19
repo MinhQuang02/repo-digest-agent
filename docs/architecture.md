@@ -14,14 +14,14 @@ admins manage its subscriptions with commands (§13).
 
 | Topic | Decision |
 |---|---|
-| Users | 10–15 internal users, about 4–5 repositories each, calling the API with `curl`; members of the subscribed Telegram groups, who ask the bot and (admins) manage the group's subscriptions from Telegram (§13) |
+| Users | Operators of one instance (sized for 10–15 people with about 4–5 repositories each), calling the API with `curl`; members of the subscribed Telegram groups, who ask the bot and (admins) manage the group's subscriptions from Telegram (§13) |
 | Repositories | Public GitHub repositories only; only the default branch is tracked. The largest expected repository has about 50k commits; no size limit is enforced |
 | Isolation | Each (repository, Telegram chat) pair is an independent subscription with its own git mirror, guide, checkpoints, caches and workspaces. Nothing is shared between subscriptions, even for the same repository |
 | Schedule | Cron expression plus IANA time zone, at most once per local day ([ADR 0006](adr/0006-cron-at-most-once-per-local-day.md)). A cron tick that arrives while the subscription is still importing is skipped. The digest is posted when analysis finishes and may be later than the cron time |
 | Background sync | Hourly and LLM-free: fetch the mirror, record activity, tags and releases, compute diffs of new commits and of commits removed by force-pushes ([ADR 0008](adr/0008-precompute-diffs-and-prefilter-in-hourly-sync.md)) |
 | Analysis | LLMs run at cron time for digests, and for questions asked in groups (§13) |
 | Reported | Technical changes, releases and tags, force-pushes (including temporary commits that were later overwritten). CI/build-only changes are not reported |
-| Models | GLM 5.3 (GreenNode endpoint, Anthropic format, [ADR 0013](adr/0013-glm-through-the-anthropic-format.md)) for everything by default: import and rebaseline ([ADR 0011](adr/0011-glm-imports-with-narrow-section-agents.md)), group analysis, digest composition, guide updates, the chat agent (GLM only). Claude Opus 5.5 (Anthropic API, model id configurable, default `claude-opus-5-5`) is selectable for import and rebaseline |
+| Models | GLM 5.3 (through a gateway, Anthropic format, [ADR 0013](adr/0013-glm-through-the-anthropic-format.md)) for everything by default: import and rebaseline ([ADR 0011](adr/0011-glm-imports-with-narrow-section-agents.md)), group analysis, digest composition, guide updates, the chat agent (GLM only). Claude Opus 5.5 (Anthropic API, model id configurable, default `claude-opus-5-5`) is selectable for import and rebaseline |
 | Guide rebuild | Only on demand (`POST /subscriptions/{id}/rebaseline`) |
 | Cost | Guide quality takes priority over cost: no cost ceiling; limits exist only to stop runaway agent loops |
 | GitHub access | git over HTTPS for history, trees and file contents ([ADR 0002](adr/0002-git-mirrors-for-history-and-diffs.md)); REST/GraphQL for repository metadata, activity, pull requests, releases and cross-checks |
@@ -31,7 +31,7 @@ admins manage its subscriptions with commands (§13).
 ## 2. Components
 
 ```text
-     curl (internal users)        Telegram groups ◀── long polling, replies
+     curl (operators)             Telegram groups ◀── long polling, replies
               │                                  │
               ▼          management commands     ▼
      ┌─────────────────┐◀────────────────┌─────────────────┐  GLM, GitHub (read)
