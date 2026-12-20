@@ -8,7 +8,7 @@ only among its entries, so no text can widen it.
 
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -45,6 +45,10 @@ class RepoScope:
     guide_sha: str | None
     live_snapshot: dict[str, Any] | None
     created_at: datetime
+    private: bool = False
+    alerts: dict[str, str] = field(default_factory=dict)  # ADR 0025: the kinds that are on
+    watch: tuple[dict[str, str], ...] = ()
+    monitor: dict[str, Any] = field(default_factory=dict)  # CI and security as last read
 
     @property
     def full_name(self) -> str:
@@ -136,4 +140,8 @@ def _repo(sub: Subscription) -> RepoScope:
         guide_sha=sub.guide_sha,
         live_snapshot=sub.live_snapshot,
         created_at=sub.created_at,
+        private=bool(sub.private),
+        alerts=dict(sub.alerts or {}),
+        watch=tuple(sub.watch or ()),
+        monitor=dict(sub.monitor or {}),
     )

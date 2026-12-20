@@ -425,7 +425,36 @@ async def _repo_card(deps: ChatDeps, repo: RepoScope) -> str:
         lines.append(f"  code tools read commit {short(live['sha'])} (latest synced snapshot)")
     else:
         lines.append("  no code snapshot yet: code tools are unavailable, use github_file")
+    lines += _monitor_lines(repo)
     return "\n".join(lines)
+
+
+def _monitor_lines(repo: RepoScope) -> list[str]:
+    """CI, security and instant alerts (ADR 0025), as the last sync saw them."""
+    lines = []
+    if repo.private:
+        lines.append("  private repository (followed with the server's GitHub token)")
+    ci = repo.monitor.get("ci") or {}
+    if ci:
+        text = f"  default branch CI: {ci.get('state')}"
+        if ci.get("sha"):
+            text += f" at {short(str(ci['sha']))}"
+        if failing := [str(f.get("name")) for f in ci.get("failing") or [] if isinstance(f, dict)]:
+            text += f"; failing: {', '.join(failing)}"
+        text += f" (checked {ci.get('checked_at', '?')[:16]}; github_checks has the details)"
+        lines.append(text)
+    security = repo.monitor.get("security") or {}
+    if security:
+        lines.append(
+            f"  open security alerts by source and severity: {security.get('open') or {}}; "
+            f"unreadable sources and GitHub's reasons: {security.get('unavailable') or 'none'}"
+        )
+    on = {kind: value for kind, value in repo.alerts.items() if value != "off"}
+    lines.append(f"  instant alerts on: {on or 'none (all off; /alerts changes them)'}")
+    if repo.watch:
+        rules = ", ".join(f"{r['type']}:{r['value']}" for r in repo.watch)
+        lines.append(f"  watch rules for pull requests: {rules}")
+    return lines
 
 
 async def _find_digest(session: AsyncSession, repo: RepoScope, ref: str) -> Digest | None:

@@ -6,16 +6,18 @@ or tuned by the measurements of phase P0.
 
 ## 1. Scope
 
-Repo Digest Agent watches public GitHub repositories. On each subscription's
-cron schedule it analyses the technical changes on the default branch and posts
-a Vietnamese digest to a Telegram chat. Between digests, members of the group
-@mention the bot to ask about the repositories the group follows, and the group's
-admins manage its subscriptions with commands (§13).
+Repo Digest Agent watches GitHub repositories, public or private (any repository its
+token can read). On each subscription's cron schedule it analyses the technical changes
+on the default branch and posts a Vietnamese digest to a Telegram chat. Between digests,
+members of the group @mention the bot to ask about the repositories the group follows,
+the group's admins manage its subscriptions with commands (§13), and the instant alerts
+the group turned on tell it about releases, CI, security alerts and watched pull
+requests after each hourly sync (§6.8).
 
 | Topic | Decision |
 |---|---|
 | Users | Operators of one instance (sized for 10–15 people with about 4–5 repositories each), calling the API with `curl`; members of the subscribed Telegram groups, who ask the bot and (admins) manage the group's subscriptions from Telegram (§13) |
-| Repositories | Public GitHub repositories only; only the default branch is tracked. The largest expected repository has about 50k commits; no size limit is enforced |
+| Repositories | Any GitHub repository the token can read, public or private ([ADR 0024](adr/0024-private-repositories.md)); only the default branch is tracked. The largest expected repository has about 50k commits; no size limit is enforced |
 | Isolation | Each (repository, Telegram chat) pair is an independent subscription with its own git mirror, guide, checkpoints, caches and workspaces. Nothing is shared between subscriptions, even for the same repository |
 | Schedule | Cron expression plus IANA time zone, at most once per local day ([ADR 0006](adr/0006-cron-at-most-once-per-local-day.md)). A cron tick that arrives while the subscription is still importing is skipped. The digest is posted when analysis finishes and may be later than the cron time |
 | Background sync | Hourly and LLM-free: fetch the mirror, record activity, tags and releases, compute diffs of new commits and of commits removed by force-pushes ([ADR 0008](adr/0008-precompute-diffs-and-prefilter-in-hourly-sync.md)) |
@@ -85,7 +87,7 @@ Unix socket│       │files                           │
 | `IMPORTING` | First records `base_sha`, the HEAD read when the import **starts**. Mirror, preprocessing and guide are built in `staging/`. Cron ticks are skipped | `ACTIVE` on success; `FAILED` on error |
 | `ACTIVE` | Activated by **one Postgres transaction**: guide v1 pointer + checkpoint #0 = `base_sha` + `next_run_at` + state | `PAUSED` on incident |
 | `FAILED` | Staging is kept; the chat and the admin channel are notified | `IMPORTING` via `POST /subscriptions/{id}/retry`; model outputs already in staging are reused, not regenerated |
-| `PAUSED` | Bot removed from the chat, or repository no longer accessible | `ACTIVE` automatically once the hourly probe succeeds |
+| `PAUSED` | Bot removed from the chat, or repository no longer readable with the token | `ACTIVE` automatically once the hourly probe succeeds |
 
 - Because checkpoint #0 is `base_sha`, everything pushed during the import
   appears in the first digest.
@@ -195,6 +197,9 @@ Each subscription owns `mirror.git`: a bare, blobless (`--filter=blob:none`),
 single-branch clone without tags
 ([ADR 0002](adr/0002-git-mirrors-for-history-and-diffs.md)).
 
+- git authenticates with the GitHub token, passed only through its environment as an
+  HTTP header for `https://github.com/` (never in the URL, the mirror's config, the
+  command line or errors; [ADR 0024](adr/0024-private-repositories.md)).
 - HEAD is read **once** per run, after taking `observed_at`, and fetched by
   exact SHA; the run works on that SHA only.
 - `added = rev-list HEAD ^checkpoint`; `removed = rev-list checkpoint ^HEAD`.
@@ -269,8 +274,9 @@ diff according to its merge style:
   the first snapshot is the baseline and reports nothing.
 - Releases: REST with ETag, compared by `id`. Releases published before the
   import read `base_sha` are baseline and never reported.
-- `default_branch` is re-read on every sync. The repository is tracked by
-  `node_id`/`id`, and 301 redirects are followed after renames.
+- `default_branch` and the repository's visibility (`private`) are re-read on every
+  sync. The repository is tracked by `node_id`/`id`, and 301 redirects are followed
+  after renames.
 
 ### 6.6 Source snapshot for code tools
 
@@ -288,6 +294,36 @@ diff according to its merge style:
 - "Anything new?" checks use ETags; `304` responses do not consume quota.
 - A GraphQL response carrying `errors` is a failure and is retried; partial data
   is never used.
+
+### 6.8 Monitors and instant alerts
+
+After every sync, `monitor.alerts.run_monitors`
+([ADR 0025](adr/0025-instant-alerts-ci-security-and-watch-rules.md)):
+
+- **CI** of the default branch, always: GitHub's `statusCheckRollup` for the ten newest
+  commits (one GraphQL query); the newest concluded rollup is the state (`passing`,
+  `failing`; `pending`, `none`, `unavailable` otherwise), with up to five failing checks.
+  A pending or unreadable answer keeps the last concluded state. Stored in
+  `subscriptions.monitor.ci`; shown by `/status` and the agent's repository card. A
+  digest reads it again when rendered (falling back to the stored state) and, while red,
+  says so; that read is not stored, so the monitor's transitions stay its own.
+- **Security alerts**, only while that alert is on: open Dependabot, code scanning and
+  secret scanning alerts and published advisories (REST, newest first); a source GitHub
+  refuses (turned off on the repository, or no permission) is recorded as unavailable
+  with GitHub's reason. New alerts are told most severe first. Open counts by severity go to
+  `subscriptions.monitor.security`.
+- **Pull requests**, only while watch alerts are on and rules exist: the 50 updated last
+  (GraphQL, with labels, author and files), matched against `subscriptions.watch`.
+- **Releases, tag changes and force-pushes** come from the rows the sync stored since
+  the previous run.
+
+Events whose kind is on (`subscriptions.alerts`; everything is off by default) become
+`alerts` rows with a unique key; CI counts only a change between `passing` and
+`failing`; security alerts and pull requests start from a baseline at the first check
+after their kind is turned on (and a security source at its first readable check). Pending rows are sent as one message to the
+subscription's chat and topic right after the sync, marked sent with the message id,
+and expire after a day of refusals. A failing monitor is logged and never fails the
+sync. Settings come from `/alerts` and `/watch` (§13.6) or `PATCH /subscriptions/{id}`.
 
 ## 7. Completeness guarantees
 
@@ -501,7 +537,8 @@ through the validating `write_section` tool
 | No commits | "Không có commit hay thay đổi gì mới" |
 
 New releases and tags and force-push warnings are always included, whatever the
-message type.
+message type. While the default branch's CI is red at render time (§6.8), one line
+before the limitations line says so, with the commit and up to five failing checks.
 
 **Priority order**
 
@@ -646,7 +683,7 @@ characters unless the asker wants detail.
 | Schedule and digests | `list_repos`, `digest_status` (job state, attempt, next retry, analyses done, why late or held), `list_digests`, `read_digest`, `change_analysis`, `pending_changes` (grouped like the next digest, from the hourly sync's data) |
 | Guide and code (live snapshot) | `read_guide`, `list_dir`, `read_file`, `search_code`, `find_symbol` |
 | History (mirror, read-only) | `git_log`, `show_commit`, `get_diff` (GitHub's API for blobs the mirror lacks), `blame` (GraphQL) |
-| GitHub live | `github_search`, `github_issue`, `github_pull`, `github_list`, `github_file`, `github_commits` |
+| GitHub live | `github_search`, `github_issue`, `github_pull`, `github_list`, `github_file`, `github_commits`, `github_checks` (a commit's check runs, with the failed ones' summaries and annotations) |
 | Memory | `search_chat_history` |
 | Admin group only (§13.8) | `admin_groups`, `admin_subscriptions`, `admin_subscription`, `admin_digests_today`, `admin_jobs`, `admin_chat_stats`, `admin_health`, `admin_config`, `admin_group_memory` |
 
@@ -735,8 +772,10 @@ the bot is a member (checked live), so the operator turns it off (BotFather
 |---|---|---|
 | `/help` | member | Usage and commands |
 | `/repos` | member | The group's subscriptions: status, schedule, next and last digest |
-| `/status <repo>` | member | Today's digest progress, last sync |
+| `/status <repo>` | member | Today's digest progress, last sync, CI of the default branch, open security alerts, the alerts that are on |
 | `/memory`, `/forget_me` | member | What the bot remembers about the group and the asker; clear the asker's profile |
+| `/alerts [repo]` | member sees, admin changes | Instant alert settings (§6.8) with one inline button per kind: a press by an admin moves it to its next option (`PATCH …` `alerts`) and redraws the message; `/alerts <repo> <kind> <option>`, `/alerts <repo> off` as text. With several repositories, buttons pick one first |
+| `/watch [repo]` | member | The watch rules; admins `add path:… label:… author:… keyword:…` (also turns watch alerts on) and `remove <n>|all` (`PATCH …` `watch`) |
 | `/subscribe <repo_url> [cron] [timezone]` | admin | `POST /subscriptions` for this chat and topic (`CHAT_DEFAULT_CRON`, `CHAT_DEFAULT_TIMEZONE`) |
 | `/unsubscribe <repo>` | admin | `DELETE`, after repeating the command with `confirm` |
 | `/schedule <repo> <cron> [timezone]` | admin | `PATCH` the schedule |
@@ -749,7 +788,10 @@ group's creator, administrators and anonymous admins (`getChatMember`, cached).
 Commands are registered with `setMyCommands` for group chats. Writes call the api
 with its basic-auth login (`API_USERNAME`, `API_PASSWORD`); a refused login is
 logged, noted to the admin channel and answered as "API unavailable". Long replies
-are split between lines into several messages.
+are split between lines into several messages. Button presses arrive as
+`callback_query` updates; a button's data (`al:<subscription>[:<kind>|off|close]`)
+resolves only among the subscriptions of the chat it was pressed in, and every press
+is answered (`answerCallbackQuery`), with a refusal for members who are not admins.
 
 ### 13.7 Configuration
 
@@ -824,7 +866,8 @@ Row-level security limits the chat service's role to one chat (§13.4).
 | Table | Main columns |
 |---|---|
 | `configuration` | `key`, `value`, `updated_at` |
-| `subscriptions` | `id`, `repo_owner`, `repo_name`, `repo_id`, `repo_node_id`, `default_branch`, `chat_id`, `thread_id`, `cron`, `timezone`, `import_model`, `status`, `base_sha`, `guide_sha`, `next_run_at`, `head_sha` and `head_observed_at` (last HEAD synced), `live_snapshot` (the chat agent's snapshot of that HEAD), `created_at` |
+| `subscriptions` | `id`, `repo_owner`, `repo_name`, `repo_id`, `repo_node_id`, `default_branch`, `chat_id`, `thread_id`, `cron`, `timezone`, `import_model`, `status`, `base_sha`, `guide_sha`, `next_run_at`, `head_sha` and `head_observed_at` (last HEAD synced), `live_snapshot` (the chat agent's snapshot of that HEAD), `private`, `alerts` (the instant alert kinds that are on), `watch` (rules), `monitor` (CI and security as last read, the monitors' baselines), `created_at` |
+| `alerts` | One line of an instant alert: `subscription_id`, `kind`, unique `key`, rendered `line`, `state` (pending, sent, expired), `created_at`, `sent_at`, `message_id` |
 | `jobs` | `id`, `subscription_id`, `kind` (`import` / `sync` / `digest` / `guide_update` / `rebaseline`), `payload`, `scheduled_at`, `state`, `attempt`, `locked_by`, `locked_at` |
 | `runs` | Timing, result, error, GitHub request count, LLM tokens, warnings, `pending` (`sha`, `tree`, `observed_at`) |
 | `digests` | One per digest: `status` (collecting, rendered, acked, abandoned), range start, `pending` (`sha`, `tree`, `observed_at`), `kind` (notable, quiet, empty), collection `report`, composition `draft` |
@@ -883,6 +926,8 @@ src/repo_digest/
   gitmirror/   per-subscription git mirrors: clone, fetch, history, diffs, snapshots
   tracking/    LLM-free collection: activity, force-pushes, diffs, noise, PR
                grouping, ref chain, tags and releases, cross-checks (collect.py)
+  monitor/     after each sync: CI, security alerts, watch rules, the instant alert
+               settings and their delivery (alerts.py, §6.8)
   agent/       model clients and probe, harness rules, code tools
   guide/       project guide: preprocessing, section agents, checks, versions, update
   digest/      digest pipeline: groups, analysis (map), composition (reduce), texts
@@ -922,6 +967,7 @@ Each phase ends with a review before the next one starts.
 | P3 – Import and guide | Preprocessing, sandbox image and tools, guide agent, staging + single-transaction activation, `/rebaseline` | sglang guide has all 11 sections within size caps and every path exists; cron ticks during import are skipped |
 | P4 – Sync and digest | Hourly LLM-free sync; at cron time group analysis and digest composition; coverage checks; rendering and splitting; pending → send → ack; guide update; workspace cleanup | 7 days live on 2–3 repositories: cross-checks report no gaps, every digest ≤ 3 messages, the guide does not grow |
 | C – Chat agent (during P4) | Telegram intake, per-group scope and RLS, chat agent with tools, memory, live GitHub tools, management commands, live snapshots (§13) | Evaluated with P4, criteria below |
+| M – Monitoring (2026-12) | Private repositories (ADR 0024); instant alerts after the hourly sync with CI status, security alerts and watch rules, settings from Telegram buttons (§6.8, ADR 0025) | Automated tests; end-to-end on a private repository with real GitHub CI |
 | P5 – Operations and evaluation | Metrics, alerts, retention; nightly `git maintenance` and the monthly mirror re-clone (ADR 0002, moved from P2); evaluation set from 1–2 weeks of hand-labelled sglang pull requests | Dashboard works; "technical" classification accuracy reaches the agreed threshold |
 
 **Joint evaluation of P4 and C** (at the end of P4's live run; one report with

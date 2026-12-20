@@ -8,6 +8,11 @@ cached (five minutes for admins, thirty seconds for members). A ``<repo>``
 argument resolves only among the group's own subscriptions, and the chat id and
 topic always come from the update, never from the arguments. Writes call the
 internal HTTP API, which runs its usual checks.
+
+``/alerts`` shows a subscription's instant alert settings with one button per kind
+(ADR 0025); every member sees them, a press by a group admin moves that kind to its
+next option through the API and redraws the buttons. ``/watch`` lists, adds and
+removes the watch rules the same way.
 """
 
 import shlex
@@ -25,11 +30,19 @@ from repo_digest.chat.api import ApiUnavailableError
 from repo_digest.chat.db import scoped
 from repo_digest.chat.runtime import ChatRuntime
 from repo_digest.chat.scope import ChatScope, OutOfScopeError, RepoScope, build_scope
-from repo_digest.chat.updates import Addressed
+from repo_digest.chat.updates import Addressed, Press
+from repo_digest.monitor.settings import (
+    ALERT_OPTIONS,
+    OFF,
+    SettingsError,
+    next_option,
+    option,
+    parse_rule,
+)
 from repo_digest.scheduler.cron import InvalidScheduleError, Schedule
 from repo_digest.storage.models import ChatMember, ChatMemory, Digest
 from repo_digest.telegram import messages as telegram_messages
-from repo_digest.telegram.client import ADMIN_STATUSES, TelegramError, escape_html
+from repo_digest.telegram.client import ADMIN_STATUSES, Buttons, TelegramError, escape_html
 
 log = structlog.get_logger(__name__)
 
@@ -40,9 +53,25 @@ WRITE_COMMANDS = frozenset(
 )
 
 
+ALERTS_DATA = "al"  # callback data: al:<subscription id>[:<kind>|off|close]
+MAX_PICK = 30
+WATCH_VERBS = frozenset({"add", "remove", "rm", "del", "delete", "clear"})
+
+
 @dataclass
 class Reply:
+    """A command's reply with inline buttons."""
+
     text: str
+    buttons: Buttons | None = None
+
+
+@dataclass
+class PressResult:
+    notice: str | None = None  # shown to the presser
+    alert: bool = False  # as a dialog
+    panel: Reply | None = None  # the message's new text and buttons
+    close: bool = False  # remove the buttons
 
 
 class Commands:
@@ -53,11 +82,11 @@ class Commands:
         self.bot = bot_username
         self._admins: dict[tuple[int, int], tuple[bool, float]] = {}
 
-    async def handle(self, message: Addressed) -> str:
+    async def handle(self, message: Addressed) -> str | Reply:
         """The reply to a command (HTML)."""
         name = message.command or "help"
-        handler: Callable[[Addressed, ChatScope, list[str]], Awaitable[str]] | None = getattr(
-            self, f"_cmd_{name}", None
+        handler: Callable[[Addressed, ChatScope, list[str]], Awaitable[str | Reply]] | None = (
+            getattr(self, f"_cmd_{name}", None)
         )
         if handler is None:
             return self._help()
@@ -79,7 +108,7 @@ class Commands:
             )
             return "⚠️ Không gọi được API quản lý lúc này; bạn thử lại sau ít phút nhé."
 
-    async def _scope(self, message: Addressed) -> ChatScope:
+    async def _scope(self, message: Addressed | Press) -> ChatScope:
         """The subscriptions a command may touch: the group's own."""
         async with scoped(self.runtime.sessions, message.chat_id) as session:
             return await build_scope(session, message.chat_id)
@@ -90,8 +119,8 @@ class Commands:
     def _not_admin(self) -> str:
         return messages.not_admin()
 
-    async def is_admin(self, message: Addressed) -> bool:
-        if message.sender.anonymous_admin:
+    async def is_admin(self, message: Addressed | Press) -> bool:
+        if isinstance(message, Addressed) and message.sender.anonymous_admin:
             return True
         key = (message.chat_id, message.sender.id)
         cached = self._admins.get(key)
@@ -151,6 +180,13 @@ class Commands:
             f"Đồng bộ gần nhất: {messages.local_time(repo.last_sync_at, tz)}"
             + (f", HEAD <code>{repo.head_sha[:7]}</code>" if repo.head_sha else ""),
         ]
+        if ci := telegram_messages.ci_status(
+            repo.full_name, repo.default_branch, repo.monitor.get("ci")
+        ):
+            lines.append(ci)
+        if security := messages.security_summary(repo.monitor.get("security")):
+            lines.append(security)
+        lines.append(messages.alerts_summary(repo.alerts))
         if digest is not None:
             state = {
                 "collecting": "đang phân tích",
@@ -286,9 +322,142 @@ class Commands:
             return f"{done} <b>{escape_html(repo.full_name)}</b>."
         return _failed(status, data)
 
+    # Instant alerts and watch rules (ADR 0025)
+
+    async def _cmd_alerts(
+        self, message: Addressed, scope: ChatScope, args: list[str]
+    ) -> str | Reply:
+        if not scope.repos:
+            return messages.no_subscription()
+        if not args:
+            if len(scope.repos) == 1:
+                return _alerts_panel(scope.repos[0])
+            return Reply(
+                messages.alerts_pick(list(scope.names)),
+                [
+                    [(f"#{r.subscription_id} {r.full_name}", f"{ALERTS_DATA}:{r.subscription_id}")]
+                    for r in scope.repos[:MAX_PICK]
+                ],
+            )
+        repo = scope.resolve(args[0])
+        if len(args) == 1:
+            return _alerts_panel(repo)
+        if not await self.is_admin(message):
+            return self._not_admin()
+        if len(args) == 2 and args[1].lower() == OFF:
+            changes = dict.fromkeys(ALERT_OPTIONS, OFF)
+        elif len(args) == 3:
+            changes = {args[1].lower(): args[2].lower()}
+        else:
+            return messages.alerts_usage()
+        status, data = await self._patch(repo, {"alerts": changes})
+        if status != 200:
+            return _failed(status, data)
+        return _alerts_panel(repo, data)
+
+    async def press(self, press: Press) -> PressResult:
+        """A press on an ``/alerts`` button."""
+        parts = press.data.split(":")
+        if parts[0] != ALERTS_DATA or len(parts) < 2 or not parts[1].isdigit():
+            return PressResult()
+        scope = await self._scope(press)
+        repo = next((r for r in scope.repos if r.subscription_id == int(parts[1])), None)
+        if repo is None:
+            return PressResult(messages.unknown_repo(scope.names)[:200], alert=True)
+        action = parts[2] if len(parts) > 2 else "show"
+        if action == "show":
+            return PressResult(panel=_alerts_panel(repo))
+        if action == "close":
+            return PressResult(close=True)
+        if action != OFF and action not in ALERT_OPTIONS:
+            return PressResult()
+        if not await self.is_admin(press):
+            return PressResult(messages.alerts_not_admin(), alert=True)
+        if action == OFF:
+            changes, notice = (
+                dict.fromkeys(ALERT_OPTIONS, OFF),
+                messages.alerts_all_off(repo.full_name),
+            )
+        else:
+            value = next_option(repo.alerts, action)
+            changes, notice = {action: value}, messages.alert_changed(action, value)
+        status, data = await self._patch(repo, {"alerts": changes})
+        if status != 200:
+            return PressResult(f"⚠️ Không đổi được ({status}); thử lại sau.", alert=True)
+        return PressResult(notice, panel=_alerts_panel(repo, data))
+
+    async def _cmd_watch(self, message: Addressed, scope: ChatScope, args: list[str]) -> str:
+        if args and args[0].lower() in WATCH_VERBS:
+            repo, rest = scope.resolve(None), args
+        elif args:
+            repo, rest = scope.resolve(args[0]), args[1:]
+        else:
+            repo, rest = scope.resolve(None), []
+        current = [dict(rule) for rule in repo.watch]
+        texts = [f"{r['type']}:{r['value']}" for r in current]
+        if not rest:
+            return messages.watch_list(repo.full_name, texts, option(repo.alerts, "watch") != OFF)
+        if not await self.is_admin(message):
+            return self._not_admin()
+        verb, values = rest[0].lower(), rest[1:]
+        body: dict[str, Any]
+        if verb == "add":
+            if not values:
+                return messages.watch_list(repo.full_name, texts, False)
+            try:
+                added = [parse_rule(value) for value in values]
+            except SettingsError as exc:
+                return f"⚠️ {escape_html(str(exc))}"
+            body = {"watch": current + [rule.as_dict() for rule in added]}
+            turned_on = option(repo.alerts, "watch") == OFF
+            if turned_on:
+                body["alerts"] = {"watch": "on"}
+            status, data = await self._patch(repo, body)
+            if status != 200:
+                return _failed(status, data)
+            return messages.watch_added(repo.full_name, [r.text for r in added], turned_on)
+        if not values:
+            return messages.watch_list(repo.full_name, texts, option(repo.alerts, "watch") != OFF)
+        if values[0].lower() == "all" or verb == "clear":
+            keep: list[dict[str, str]] = []
+        else:
+            try:
+                drop = {int(v) for v in values}
+            except ValueError:
+                return "Cú pháp: <code>/watch [repo] remove &lt;số|all&gt;</code> (số trong /watch)"
+            keep = [rule for i, rule in enumerate(current, 1) if i not in drop]
+        status, data = await self._patch(repo, {"watch": keep})
+        if status != 200:
+            return _failed(status, data)
+        return messages.watch_removed(repo.full_name, len(current) - len(keep))
+
+    async def _patch(self, repo: RepoScope, body: dict[str, Any]) -> tuple[int, Any]:
+        path = f"/subscriptions/{repo.subscription_id}"
+        return await self.runtime.api.request("PATCH", path, body)
+
     def _help(self) -> str:
         config = self.runtime.settings
         return messages.help_text(self.bot, config.chat_default_cron, config.chat_default_timezone)
+
+
+def _alerts_panel(repo: RepoScope, data: dict[str, Any] | None = None) -> Reply:
+    """The settings message of ``repo``: from the API's answer after a change, else from
+    the scope (what the database held when the command came)."""
+    stored = (data or {}).get("alerts") if data else repo.alerts
+    settings = {kind: option(stored or {}, kind) for kind in ALERT_OPTIONS}
+    rules = len(data.get("watch") or []) if data else len(repo.watch)
+    ci = data.get("ci") if data else repo.monitor.get("ci")
+    text = messages.alerts_panel(
+        repo.full_name, settings, rules, telegram_messages.ci_status(repo.full_name,
+                                                                     repo.default_branch, ci)
+    )  # fmt: skip
+    data_prefix = f"{ALERTS_DATA}:{repo.subscription_id}"
+    buttons: list[list[tuple[str, str]]] = [
+        [(messages.alert_choice(kind, value), f"{data_prefix}:{kind}")]
+        for kind, value in settings.items()
+    ]
+    buttons.append([("🔕 Tắt hết", f"{data_prefix}:{OFF}"), ("✖ Đóng", f"{data_prefix}:close")])
+    return Reply(text, buttons)
 
 
 def _status(repo: RepoScope) -> str:

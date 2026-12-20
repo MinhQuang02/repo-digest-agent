@@ -150,6 +150,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it (`scripts/smoke-test.sh`) before master commits and tags publish amd64 and arm64
   with an SBOM and provenance; a `v*` tag must match `pyproject.toml` and gets a GitHub
   release; Dependabot proposes weekly updates (actions, Python, base image).
+- Private repositories (ADR 0024): any repository the GitHub token can read can be
+  followed; git gets the token only as an HTTP header through its environment (never in
+  the URL, the mirror's config or the command line); `subscriptions.private` is
+  recorded and refreshed by every sync, a visibility change is told to the admin group,
+  and the group's confirmation says that its digests and answers about the code are
+  shown to every member. A sync no longer pauses a subscription whose repository turned
+  private.
+- Instant alerts (ADR 0025), all off until a group admin turns them on: new releases,
+  deleted or moved tags, force-pushes, the default branch's CI turning red (and green),
+  security alerts above a severity (Dependabot, code scanning, secret scanning,
+  advisories) and pull requests matching watch rules (path globs, labels, authors,
+  keywords). They are checked after every hourly sync, each event is recorded once
+  (`alerts` table, unique keys) and all lines of a sync go out as one message to the
+  group and topic; refused sends wait for the next sync and expire after a day.
+  `/alerts` shows one inline button per kind (a press by an admin moves it to its next
+  option), `/watch` lists and edits the rules; the api's `PATCH` takes `alerts` and
+  `watch`. The CI status is read at every sync: `/status` and the agent's repository
+  card show it, and a digest reads it again when rendered and says so while the branch
+  is red; the agent's new `github_checks` tool reads a commit's check runs and failure
+  annotations. `/status` also lists open security alerts and the alerts that are on;
+  a security source GitHub refuses is listed with GitHub's reason (turned off on the
+  repository, or a token without the permission) and starts from a baseline once it
+  becomes readable; new security alerts come most severe first.
 - Answers in the admin group no longer link a bare `#7` to an issue of the repository
   they talk about: there it names a subscription, digest or job, so only
   `owner/name#7` links, and the admin prompt asks for that form. The agent's text

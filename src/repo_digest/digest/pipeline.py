@@ -27,8 +27,9 @@ The guide update (ADR 0009) is a job of its own, run after the due digests
 """
 
 import asyncio
+import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -46,10 +47,12 @@ from repo_digest.agent.tools import CodeDeps
 from repo_digest.digest.analysis import AnalysisRun, GroupAnalysisResult, analyze_groups
 from repo_digest.digest.compose import DigestDraft, compose, fallback_draft
 from repo_digest.digest.groups import ChangeGroup, load_groups
+from repo_digest.github.client import GitHubError
 from repo_digest.guide.sections import BY_NAME, assemble, check_guide
 from repo_digest.guide.store import read_version, write_version
 from repo_digest.guide.update import ALWAYS, parse_guide, stale_sections, update_guide
 from repo_digest.guide.workspace import create_workspace, remove_workspace
+from repo_digest.monitor import ci as ci_state
 from repo_digest.scheduler import queue
 from repo_digest.storage.models import (
     Checkpoint,
@@ -95,6 +98,7 @@ class SubInfo:
     timezone: str
     guide_version_id: int | None
     guide_sha: str | None
+    ci: dict[str, Any] | None = None  # the default branch's CI (the last sync's, then fresh)
 
 
 async def run_digest(
@@ -322,6 +326,7 @@ async def _produce(
             f"{len(unanalysed)} thay đổi chưa phân tích được{cause}, chỉ được đếm ({labels}{more})",
         )
     draft = draft or DigestDraft(entries=[], rest=[], rest_hint="")
+    info = replace(info, ci=await _current_ci(services, info))
     view = build_view(info, digest, groups, draft, services.clock())
     view.unanalysed = len(unanalysed)
     view.limitations += notes
@@ -392,7 +397,33 @@ def build_view(
         rest=len(groups) - len(shown),  # counted: rest, prefiltered and unanalysed groups
         rest_hint=hint,
         limitations=list(report.get("limitations") or []),
+        **_ci_failing(info.ci),
     )
+
+
+async def _current_ci(services: "Services", info: SubInfo) -> dict[str, Any] | None:
+    """The default branch's CI as GitHub reports it now, so the digest never shows a red
+    branch the hourly sync saw before a fix; the last sync's state when GitHub cannot
+    answer. Not stored: the monitors compare with what they stored themselves."""
+    owner, name = info.repo.split("/", 1)
+    try:
+        now = await ci_state.read_ci(
+            services.github, owner, name, info.branch, now=services.clock()
+        )
+    except GitHubError as exc:
+        log.warning("digest.ci_unreadable", subscription_id=info.id, error=str(exc))
+        return info.ci
+    return ci_state.kept(info.ci, now)
+
+
+def _ci_failing(ci: dict[str, Any] | None) -> dict[str, Any]:
+    """The digest's CI line: only while the default branch is red (ADR 0025)."""
+    if not ci or ci.get("state") != "failing":
+        return {}
+    if not re.fullmatch(r"[0-9a-f]{40}", str(ci.get("sha"))):
+        return {}
+    names = [str(f["name"]) for f in ci.get("failing") or [] if isinstance(f, dict)]
+    return {"ci_failing_sha": str(ci["sha"]), "ci_failing": names}
 
 
 async def _deliver_and_ack(
@@ -795,6 +826,7 @@ def _info(sub: Subscription) -> SubInfo:
         timezone=sub.timezone,
         guide_version_id=sub.guide_version_id,
         guide_sha=sub.guide_sha,
+        ci=(sub.monitor or {}).get("ci"),
     )
 
 

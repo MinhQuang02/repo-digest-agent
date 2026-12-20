@@ -38,11 +38,11 @@ from repo_digest import __version__
 from repo_digest.agent.models import ModelDownError, probe_model
 from repo_digest.chat import memory, messages
 from repo_digest.chat.agent import with_thinking
-from repo_digest.chat.commands import Commands
+from repo_digest.chat.commands import Commands, Reply
 from repo_digest.chat.db import scoped, unscoped
 from repo_digest.chat.runtime import ChatRuntime
 from repo_digest.chat.scope import ChatScope, OutOfScopeError, RepoScope, build_scope
-from repo_digest.chat.updates import Addressed
+from repo_digest.chat.updates import Addressed, Press
 from repo_digest.config import (
     KNOWN_KEYS,
     WORKER_STARTUP_KEYS,
@@ -178,7 +178,7 @@ class AdminCommands(Commands):
         self.started = time.monotonic()
         self.drafts: dict[int, Draft] = {}  # by author: one announcement each
 
-    async def handle(self, message: Addressed) -> str:
+    async def handle(self, message: Addressed) -> str | Reply:
         try:
             return await super().handle(message)
         except Exception as exc:  # the operator gets an answer, the log the details
@@ -188,7 +188,7 @@ class AdminCommands(Commands):
                 f"({escape_html(type(exc).__name__)}); chi tiết trong log của chat."
             )
 
-    async def _scope(self, message: Addressed) -> ChatScope:
+    async def _scope(self, message: Addressed | Press) -> ChatScope:
         return await self.everything(message.chat_id)
 
     async def everything(self, admin_chat: int) -> AdminScope:

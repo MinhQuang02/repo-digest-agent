@@ -38,6 +38,8 @@ from repo_digest.gitmirror.mirror import GitLimits, Mirror
 from repo_digest.guide.builder import GuideRequest, GuideResult, ModelFactory, build_guide
 from repo_digest.guide.store import write_version
 from repo_digest.jobs.live import refresh_live_snapshot
+from repo_digest.monitor.alerts import deliver as deliver_alerts
+from repo_digest.monitor.alerts import run_monitors
 from repo_digest.sandbox.client import SandboxClient
 from repo_digest.scheduler.cron import Schedule
 from repo_digest.storage.models import (
@@ -107,6 +109,7 @@ class Services:
             self.git_limits,
             protocols=self.git_protocols,
             min_free_bytes=self.config.min_free_disk_mb * 2**20,
+            token=self.config.github_token.get_secret_value(),
         )
         return RepoContext(
             subscription_id=sub.id,
@@ -364,10 +367,8 @@ async def run_sync(services: Services, job: Job) -> Outcome:
     problem: str | None = None
     try:
         repository = await services.github.get_repository_by_id(repo_id)
-        if repository.private:
-            problem = "kho mã đã chuyển sang private"
     except RepositoryNotFoundError:
-        problem = "kho mã không còn truy cập được (đã xóa, chuyển private hoặc đổi quyền)"
+        problem = "kho mã không còn đọc được bằng GitHub token (đã xóa hoặc token mất quyền)"
     new_chat_id: int | None = None
     try:
         status = await services.telegram.bot_status(chat_id)
@@ -401,13 +402,17 @@ async def run_sync(services: Services, job: Job) -> Outcome:
         await services.admin.notify(messages.admin_resumed(subscription_id, repo_name))
     details: dict[str, Any] = {"transition": transition, "problem": problem, "notes": notes}
     # A subscription paused only because of Telegram keeps collecting (architecture §3).
-    if repository is not None and not repository.private:
+    if repository is not None:
         details["collection"] = collection = await sync_repository(ctx)
         details["live_snapshot"] = await refresh_live_snapshot(services, ctx, collection["head"])
         if limitations := collection["force_pushes"]["limitations"]:
             await services.admin.notify(
                 messages.admin_limitations(subscription_id, repo_name, limitations)
             )
+        details["monitors"] = await run_monitors(ctx)
+        details["alerts"] = await deliver_alerts(
+            services.sessions, services.telegram, subscription_id, now=services.clock()
+        )
     return Outcome(RunResult.OK, details)
 
 
@@ -493,6 +498,10 @@ def _apply_repository(sub: Subscription, repo: Repository) -> list[str]:
     if sub.default_branch != repo.default_branch:
         notes.append(f"nhánh mặc định đổi từ {sub.default_branch} sang {repo.default_branch}")
         sub.default_branch = repo.default_branch
+    if sub.private != repo.private:
+        if sub.base_sha is not None:  # not on the import's first look
+            notes.append("kho mã chuyển sang " + ("private" if repo.private else "public"))
+        sub.private = repo.private
     return notes
 
 

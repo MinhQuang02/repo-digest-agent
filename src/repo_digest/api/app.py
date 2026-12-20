@@ -19,8 +19,10 @@ from repo_digest.telegram.client import TelegramClient
 CHECK_MAX_WAIT_SECONDS = 10.0
 
 DESCRIPTION = """\
-Watches public GitHub repositories and posts a Vietnamese digest of the technical
-changes on each one's default branch to a Telegram group, on a cron schedule.
+Watches GitHub repositories (public, or private ones the server's token can read) and
+posts a Vietnamese digest of the technical changes on each one's default branch to a
+Telegram group, on a cron schedule; between digests it sends the instant alerts each
+subscription turned on (`alerts`, `watch`).
 One **subscription** is one (repository, group) pair with its own schedule.
 
 ### Trying it out

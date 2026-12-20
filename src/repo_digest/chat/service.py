@@ -41,7 +41,7 @@ from repo_digest.agent.models import ModelDownError
 from repo_digest.chat import agent, memory, messages, prompt
 from repo_digest.chat.admin import AdminCommands, AdminScope
 from repo_digest.chat.api import ApiUnavailableError
-from repo_digest.chat.commands import Commands
+from repo_digest.chat.commands import Commands, Reply
 from repo_digest.chat.db import scoped, unscoped
 from repo_digest.chat.render import LinkPolicy, render_answer, split_lines, to_plain
 from repo_digest.chat.runtime import ChatRuntime, Slots
@@ -53,6 +53,7 @@ from repo_digest.chat.updates import (
     Bot,
     Membership,
     Migration,
+    Press,
     Sender,
     parse,
 )
@@ -69,7 +70,7 @@ from repo_digest.storage.models import (
     QuestionState,
     TelegramState,
 )
-from repo_digest.telegram.client import TelegramError
+from repo_digest.telegram.client import Buttons, TelegramError
 
 log = structlog.get_logger(__name__)
 
@@ -220,6 +221,8 @@ class ChatService:
                 await self._on_migration(event)
             case Addressed():
                 await self._on_message(event)
+            case Press():
+                await self._on_press(event)
 
     async def _on_membership(self, event: Membership) -> None:
         now = self.runtime.clock()
@@ -260,6 +263,40 @@ class ChatService:
                 )
             except ApiUnavailableError as exc:
                 log.warning("chat.migration_patch_failed", error=str(exc))
+
+    async def _on_press(self, press: Press) -> None:
+        """A press on a settings button (ADR 0025); always answered, so the button's
+        spinner stops."""
+        config = self.runtime.settings
+        admin = press.chat_id == config.telegram_admin_chat_id
+        telegram = self.runtime.telegram
+        if not config.chat_enabled and not admin:
+            self.dropped += 1
+            return
+        commands = self.admin_commands if admin else self.commands
+        assert commands is not None  # noqa: S101
+        try:
+            result = await commands.press(press)
+        except Exception:
+            log.exception("chat.press_failed", chat_id=press.chat_id)
+            result = None
+        try:
+            if result is not None and result.panel is not None:
+                await telegram.edit_message_text(
+                    press.chat_id, press.message_id, result.panel.text,
+                    buttons=result.panel.buttons or [],
+                )  # fmt: skip
+            elif result is not None and result.close:
+                await telegram.edit_message_reply_markup(press.chat_id, press.message_id)
+        except TelegramError as exc:
+            log.warning("chat.press_edit_failed", chat_id=press.chat_id, error=exc.description)
+        notice = result.notice if result else "⚠️ Có lỗi; thử lại sau."
+        try:
+            await telegram.answer_callback_query(
+                press.query_id, notice, alert=bool(result and result.alert)
+            )
+        except TelegramError as exc:  # too old, or already answered
+            log.info("chat.press_answer_failed", chat_id=press.chat_id, error=exc.description)
 
     async def _on_message(self, message: Addressed) -> None:
         config = self.runtime.settings
@@ -837,13 +874,18 @@ class ChatService:
 
     # Telegram
 
-    async def _reply(self, message: Addressed, html: str) -> None:
-        """A command's reply; a long one (the admin group's lists) in several messages."""
+    async def _reply(self, message: Addressed, reply: str | Reply) -> None:
+        """A command's reply; a long one (the admin group's lists) in several messages,
+        the buttons under the last."""
+        html, buttons = (reply.text, reply.buttons) if isinstance(reply, Reply) else (reply, None)
         try:
-            for part in split_lines(html):
+            parts = split_lines(html)
+            for index, part in enumerate(parts):
                 await self._send(
-                    message.chat_id, part, thread_id=message.thread_id, reply_to=message.message_id
-                )
+                    message.chat_id, part, thread_id=message.thread_id,
+                    reply_to=message.message_id,
+                    buttons=buttons if index == len(parts) - 1 else None,
+                )  # fmt: skip
         except TelegramError as exc:
             log.warning("chat.reply_failed", chat_id=message.chat_id, error=exc.description)
 
@@ -851,21 +893,28 @@ class ChatService:
         return {"questions": self.slots.busy, "compactions": len(self.compactions)}
 
     async def _send(
-        self, chat_id: int, html: str, *, thread_id: int | None = None, reply_to: int | None = None
+        self,
+        chat_id: int,
+        html: str,
+        *,
+        thread_id: int | None = None,
+        reply_to: int | None = None,
+        buttons: Buttons | None = None,
     ) -> int:
         """Send HTML, once more as plain text if Telegram refuses the markup."""
         telegram = self.runtime.telegram
         try:
             return await telegram.send_message(
-                chat_id, html, thread_id=thread_id, reply_to=reply_to
+                chat_id, html, thread_id=thread_id, reply_to=reply_to, buttons=buttons
             )
         except TelegramError as exc:
             if "parse" not in exc.description.lower():
                 raise
             log.warning("chat.html_refused", chat_id=chat_id, error=exc.description)
             return await telegram.send_message(
-                chat_id, to_plain(html), thread_id=thread_id, reply_to=reply_to, html=False
-            )
+                chat_id, to_plain(html), thread_id=thread_id, reply_to=reply_to, html=False,
+                buttons=buttons,
+            )  # fmt: skip
 
     async def _edit(self, chat_id: int, message_id: int, html: str) -> bool:
         """Replace a message's text; False if it cannot be edited (deleted, too old)."""

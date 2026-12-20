@@ -45,11 +45,16 @@ class FakeTelegram:
         self.next_message_id = 1000
         self.next_update_id = 1
         self.polls: list[int | None] = []  # the offset of each getUpdates
+        self.answers: list[dict[str, Any]] = []  # answerCallbackQuery payloads
+        self.markup_edits: list[dict[str, Any]] = []  # editMessageReplyMarkup payloads
+        self.next_query_id = 1
         handlers: dict[str, Callable[[httpx.Request], Any]] = {
             "getMe": self._me,
             "getUpdates": self._get_updates,
             "sendMessage": self._send,
             "editMessageText": self._edit,
+            "answerCallbackQuery": self._answer,
+            "editMessageReplyMarkup": self._markup,
             "sendChatAction": self._action,  # async: it can take a while
             "getChatMember": self._member,
             "setMyCommands": self._ok,
@@ -119,6 +124,40 @@ class FakeTelegram:
                 }
             }
         )
+
+    def press(
+        self,
+        chat_id: int,
+        message_id: int,
+        data: str,
+        *,
+        at: datetime,
+        user: dict[str, Any] | None = None,
+    ) -> str:
+        """Queue a press on a button of the bot's message; returns the query id."""
+        query_id = str(self.next_query_id)
+        self.next_query_id += 1
+        self._push(
+            {
+                "callback_query": {
+                    "id": query_id,
+                    "from": user or ALICE,
+                    "data": data,
+                    "message": {
+                        "message_id": message_id,
+                        "date": int(at.timestamp()),
+                        "chat": {"id": chat_id, "type": "group", "title": f"Group {chat_id}"},
+                        "from": {"id": BOT_ID, "is_bot": True},
+                    },
+                }
+            }
+        )
+        return query_id
+
+    def buttons(self, message: dict[str, Any]) -> list[tuple[str, str]]:
+        """A sent or edited message's buttons as (label, callback data), row after row."""
+        rows = (message.get("reply_markup") or {}).get("inline_keyboard") or []
+        return [(b["text"], b["callback_data"]) for row in rows for b in row]
 
     def texts(self, chat_id: int | None = None) -> list[str]:
         """Every text the bot showed: sent messages and their last edits."""
@@ -200,6 +239,16 @@ class FakeTelegram:
         payload = json.loads(request.content)
         status = self.statuses.get((payload["chat_id"], payload["user_id"]), "member")
         return _ok({"status": status, "user": {"id": payload["user_id"]}})
+
+    def _answer(self, request: httpx.Request) -> httpx.Response:
+        self.calls.append("answerCallbackQuery")
+        self.answers.append(json.loads(request.content))
+        return _ok(True)
+
+    def _markup(self, request: httpx.Request) -> httpx.Response:
+        self.calls.append("editMessageReplyMarkup")
+        self.markup_edits.append(json.loads(request.content))
+        return _ok(True)
 
     def _ok(self, request: httpx.Request) -> httpx.Response:
         return _ok(True)

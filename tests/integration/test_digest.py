@@ -249,6 +249,40 @@ async def test_quiet_and_empty_digests(
     assert checkpoints == [(0, base), (1, base), (2, ci)]
 
 
+async def test_the_digest_reads_the_ci_state_when_it_is_rendered(
+    services: Services,
+    mock_http: respx.MockRouter,
+    github: FakeGitHub,
+    guide_model: ScriptedGuideModel,
+) -> None:
+    sub = await imported(services, mock_http)
+    head = github.origin.head()
+    red = {"state": "failing", "sha": "b" * 40, "failing": [{"name": "CI / old"}]}
+    async with services.sessions() as session, session.begin():
+        row = await session.get(Subscription, sub.id)
+        assert row is not None
+        row.monitor = {"ci": red}  # the hourly sync saw the branch red
+    github.rollups = [(head, github.rollup("SUCCESS"))]  # fixed since
+
+    await handle(services, await new_job(services, sub, JobKind.DIGEST))
+    github.rollups = [(head, github.rollup("FAILURE", "tests"))]
+    clock = services.clock
+    services = replace(services, clock=lambda: clock() + timedelta(days=1))
+    await handle(services, await new_job(services, sub, JobKind.DIGEST))
+
+    fixed, broken = sent_texts(mock_http, CHAT)[-2:]
+    assert "CI nhánh" not in fixed
+    assert (
+        f'CI nhánh main đang đỏ</b> ở <a href="https://github.com/sgl-project/sglang/commit/{head}">'
+        in broken
+    )
+    assert broken.endswith("CI / tests")
+    async with services.sessions() as session:
+        stored = await session.get(Subscription, sub.id)
+    assert stored is not None
+    assert stored.monitor == {"ci": red}  # the monitors keep comparing with their own reads
+
+
 async def test_a_mismatch_holds_the_digest_and_tells_the_chat_on_the_third_attempt(
     services: Services, mock_http: respx.MockRouter, github: FakeGitHub
 ) -> None:

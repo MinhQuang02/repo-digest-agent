@@ -363,3 +363,58 @@ async def github_commits(
         )
 
     return await run_tool(ctx, repo, messages.ACTIVITY_GITHUB, body)
+
+
+async def github_checks(
+    ctx: RunContext[ChatDeps], ref: str | None = None, repo: str | None = None
+) -> str:
+    """The CI checks of a commit on GitHub (default: the default branch's HEAD): each check
+    run's conclusion and, for the failed ones, their summary and first annotations (file,
+    line, message): for why CI is red."""
+
+    async def body(target: RepoScope) -> str:
+        deps = ctx.deps
+        commit = ref or target.default_branch
+        if not _REF.fullmatch(commit) or ".." in commit:
+            raise Refusal(f"invalid ref {ref!r}")
+        try:
+            data = await github_get(
+                deps, f"{base(target)}/commits/{quote(commit, safe='')}/check-runs",
+                {"per_page": 50},
+            )  # fmt: skip
+        except NotFoundError:
+            raise Refusal(f"no commit, branch or tag {commit!r}") from None
+        runs = list(data.get("check_runs") or [])
+        if not runs:
+            return f"{stamp(deps)} {commit} has no check runs (no CI, or CI not reported yet)."
+        lines = [f"{stamp(deps)} Check runs of {commit} ({len(runs)}):"]
+        failed = 0
+        for run in runs:
+            conclusion = run.get("conclusion") or run.get("status")
+            line = f"- {run.get('name')}: {conclusion}"
+            if run.get("html_url"):
+                line += f" ({run['html_url']})"
+            lines.append(line)
+            if conclusion not in ("failure", "timed_out", "startup_failure") or failed >= 3:
+                continue
+            failed += 1
+            output = run.get("output") or {}
+            if output.get("title") or output.get("summary"):
+                lines.append(f"  {clip(str(output.get('title') or ''), 200)}: "
+                             f"{clip(str(output.get('summary') or ''), 600)}")  # fmt: skip
+            if run.get("id") and (output.get("annotations_count") or 0) > 0:
+                try:
+                    notes = await github_get(
+                        deps, f"{base(target)}/check-runs/{int(run['id'])}/annotations",
+                        {"per_page": 10},
+                    )  # fmt: skip
+                except NotFoundError:
+                    notes = []
+                lines += [
+                    f"  {n.get('path')}:{n.get('start_line')}: {n.get('annotation_level')} "
+                    f"{clip(str(n.get('message') or ''), 300)}"
+                    for n in notes
+                ]
+        return "\n".join(lines)
+
+    return await run_tool(ctx, repo, messages.ACTIVITY_GITHUB, body)

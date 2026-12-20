@@ -8,6 +8,7 @@ from repo_digest.gitmirror.mirror import (
     GitLimits,
     Mirror,
     ObjectUnavailableError,
+    auth_env,
 )
 from tests.gitrepo import Origin
 
@@ -37,6 +38,26 @@ async def test_clone_is_bare_blobless_and_configured(mirror: Mirror, origin: Ori
     assert "auto = 0" in config
     assert await mirror.rev_list(origin.head()) == [origin.head()]
     assert not list(mirror.path.parent.glob("*.tmp-*"))
+
+
+async def test_a_token_reaches_git_only_through_its_environment(
+    tmp_path: Path, origin: Origin
+) -> None:
+    token = "github_pat_never_stored"
+    mirror = Mirror(tmp_path / "m.git", origin.url, GitLimits(), protocols="file", token=token)
+
+    await mirror.clone("main")
+    await mirror.ensure_url()
+
+    env = auth_env(token)
+    assert env["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraHeader"
+    assert env["GIT_CONFIG_VALUE_0"].startswith("Authorization: Basic ")
+    assert token not in env["GIT_CONFIG_VALUE_0"]  # base64 of x-access-token:<token>
+    stored = "".join(p.read_text(errors="replace") for p in mirror.path.rglob("*") if p.is_file()
+                     and p.suffix not in (".pack", ".idx"))  # fmt: skip
+    assert token not in stored
+    assert "extraHeader" not in (mirror.path / "config").read_text()
+    assert token not in mirror.url
 
 
 async def test_clone_refuses_when_disk_is_short(tmp_path: Path, origin: Origin) -> None:

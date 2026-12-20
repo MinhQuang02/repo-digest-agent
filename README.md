@@ -1,9 +1,11 @@
 # Repo Digest Agent
 
-Repo Digest Agent watches public GitHub repositories and, on each subscription's
-cron schedule, posts a Vietnamese digest of the technical changes on the default
-branch to a Telegram chat: notable pull requests, releases and tags, breaking
-changes, and force-pushes that rewrote history.
+Repo Digest Agent watches GitHub repositories, public or private (any repository its
+token can read), and, on each subscription's cron schedule, posts a Vietnamese digest of
+the technical changes on the default branch to a Telegram chat: notable pull requests,
+releases and tags, breaking changes, and force-pushes that rewrote history. Between
+digests it can alert the group at once about what the group chose: new releases, CI
+turning red, security alerts, pull requests touching watched code.
 
 > **Status:** pre-alpha. Phases P0–P4 (daily Vietnamese digests, with the project
 > guide updated after each one) and the chat agent (phase C) are built and ran live
@@ -26,6 +28,16 @@ changes, and force-pushes that rewrote history.
   significant fixes. Everything else becomes a single count with a compare link.
 - **Independent subscriptions.** Each (repository, chat) pair has its own
   mirror, guide, checkpoints and schedule.
+- **Private repositories.** Anything the server's GitHub token can read can be
+  followed; git gets the token only through its environment
+  ([ADR 0024](docs/adr/0024-private-repositories.md)).
+- **Instant alerts, all opt-in.** `/alerts` shows one button per kind: new releases,
+  deleted or moved tags, force-pushes, the default branch's CI turning red (and green
+  again), security alerts above a chosen severity (Dependabot, code scanning, secret
+  scanning, advisories), and pull requests matching `/watch` rules (paths, labels,
+  authors, keywords). Everything is off until a group admin turns it on; each event is
+  told once, in one message per hourly sync
+  ([ADR 0025](docs/adr/0025-instant-alerts-ci-security-and-watch-rules.md)).
 - **Ask the bot.** Members @mention the bot to ask about the group's repositories:
   the digests, the code at the last sync, history, issues and pull requests. Admins
   manage the group's subscriptions with commands (`/subscribe`, `/schedule`, …).

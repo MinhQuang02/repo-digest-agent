@@ -30,3 +30,5 @@ and the old record's status is updated to point at it.
 | [0021](0021-ci-images-on-ghcr-and-manual-deploys.md) | CI publishes images to GHCR, deploys pull them by hand | Superseded by [0022](0022-public-image-without-deploys-from-ci.md) |
 | [0022](0022-public-image-without-deploys-from-ci.md) | A public image on GHCR, no deploys from CI | Accepted (amended by [0023](0023-configuration-from-the-environment.md)) |
 | [0023](0023-configuration-from-the-environment.md) | Configuration from the environment, through `migrate` | Accepted |
+| [0024](0024-private-repositories.md) | Private repositories, with the server's GitHub token | Accepted |
+| [0025](0025-instant-alerts-ci-security-and-watch-rules.md) | Instant alerts, CI status, security alerts and watch rules | Accepted |

@@ -48,6 +48,23 @@ class ImportModel(StrEnum):
     OPUS = "opus"
 
 
+class AlertKind(StrEnum):
+    """Instant alerts (ADR 0025): what a subscription can be told about between digests."""
+
+    RELEASE = "release"
+    TAG = "tag"
+    FORCE_PUSH = "force_push"
+    CI = "ci"
+    SECURITY = "security"
+    WATCH = "watch"
+
+
+class AlertState(StrEnum):
+    PENDING = "pending"
+    SENT = "sent"
+    EXPIRED = "expired"  # Telegram refused it for a day
+
+
 class JobKind(StrEnum):
     IMPORT = "import"
     SYNC = "sync"
@@ -146,10 +163,53 @@ class Subscription(Base):
     # Workspace of the last synced HEAD that the chat agent reads (ADR 0017):
     # {"name", "sha", "created_at"}; written by the worker only.
     live_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    # Followed with the GitHub token's access (ADR 0024); refreshed by every sync.
+    private: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), default=False)
+    # Instant alerts (ADR 0025), all off by default: {kind: option}, set through the API.
+    alerts: Mapped[dict[str, str]] = mapped_column(
+        JSONB, server_default=text("'{}'::jsonb"), default=dict
+    )
+    # Watch rules for pull requests: [{"type": "path"|"label"|"author"|"keyword", "value"}].
+    watch: Mapped[list[dict[str, str]]] = mapped_column(
+        JSONB, server_default=text("'[]'::jsonb"), default=list
+    )
+    # What the worker's monitors last saw: {"ci": {...}, "security": {...}, "refs_at",
+    # "security_at", "watch_at"}; written by the worker only.
+    monitor: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, server_default=text("'{}'::jsonb"), default=dict
+    )
     created_at: Mapped[datetime] = _now()
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+
+
+class Alert(Base):
+    """One line of an instant alert (ADR 0025); ``key`` keeps it from being sent twice."""
+
+    __tablename__ = "alerts"
+    __table_args__ = (
+        UniqueConstraint("subscription_id", "key", name="uq_alerts_key"),
+        CheckConstraint(f"kind IN ({_values(AlertKind)})", name="kind"),
+        CheckConstraint(f"state IN ({_values(AlertState)})", name="state"),
+        Index(
+            "ix_alerts_pending",
+            "subscription_id",
+            postgresql_where=text("state = 'pending'"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    subscription_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("subscriptions.id", ondelete="CASCADE")
+    )
+    kind: Mapped[str] = mapped_column(Text)
+    key: Mapped[str] = mapped_column(Text)
+    line: Mapped[str] = mapped_column(Text)  # Telegram HTML, built by code
+    state: Mapped[str] = mapped_column(Text, default=AlertState.PENDING)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    message_id: Mapped[int | None] = mapped_column(BigInteger)
 
 
 class Job(Base):

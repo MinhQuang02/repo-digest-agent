@@ -2,7 +2,7 @@ from typing import Any
 
 import pytest
 
-from repo_digest.chat.updates import Addressed, Bot, Membership, Migration, parse
+from repo_digest.chat.updates import Addressed, Bot, Membership, Migration, Press, parse
 
 BOT = Bot(777, "digest_test_bot")
 GROUP = {"id": -100, "type": "group", "title": "Team"}
@@ -196,3 +196,36 @@ def test_raw_arguments_keep_their_lines() -> None:
     assert isinstance(event, Addressed)
     assert event.args == "all Bảo trì lúc 22:00"
     assert event.raw_args == "all Bảo trì\nlúc 22:00"
+
+
+def press(chat: dict[str, Any], **fields: Any) -> dict[str, Any]:
+    message = {"message_id": 9, "date": 1_760_000_000, "chat": chat, "from": {"id": 777}}
+    query = {"id": "q1", "from": ALICE, "data": "al:3:ci", "message": message} | fields
+    return {"update_id": 2, "callback_query": query}
+
+
+def test_a_button_press_in_a_group_is_a_press() -> None:
+    event = parse(press(GROUP), BOT)
+
+    assert isinstance(event, Press)
+    assert (event.query_id, event.chat_id, event.message_id, event.data) == (
+        "q1",
+        -100,
+        9,
+        "al:3:ci",
+    )
+    assert event.sender.id == 1
+    assert event.sender.name == "Alice Ng"
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        press({"id": 1, "type": "private"}),  # private chats are never answered
+        press(GROUP, data=None),
+        press(GROUP, message={"message_id": 9, "date": 0, "chat": GROUP, "from": {"id": 5}}),
+        press(GROUP, **{"from": {"id": 2, "is_bot": True, "first_name": "B"}}),
+    ],
+)
+def test_presses_that_are_not_ours_are_dropped(update: dict[str, Any]) -> None:
+    assert parse(update, BOT) is None

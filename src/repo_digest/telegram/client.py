@@ -33,6 +33,16 @@ _UNAVAILABLE = (
 
 log = structlog.get_logger(__name__)
 
+Buttons = Sequence[Sequence[tuple[str, str]]]  # rows of (label, callback data)
+
+
+def inline_keyboard(buttons: Buttons) -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [{"text": label, "callback_data": data} for label, data in row] for row in buttons
+        ]
+    }
+
 
 class TelegramError(Exception):
     def __init__(self, description: str, error_code: int | None = None) -> None:
@@ -93,10 +103,12 @@ class TelegramClient:
         thread_id: int | None = None,
         reply_to: int | None = None,
         html: bool = True,
+        buttons: Buttons | None = None,
     ) -> int:
         """Send a message (HTML unless ``html`` is false); returns its message_id.
 
         ``reply_to`` makes it a reply; it is still sent if that message is gone.
+        ``buttons`` are inline keyboard rows of (label, callback data).
         """
         payload: dict[str, Any] = {
             "chat_id": chat_id,
@@ -105,6 +117,8 @@ class TelegramClient:
         }
         if html:
             payload["parse_mode"] = "HTML"
+        if buttons:
+            payload["reply_markup"] = inline_keyboard(buttons)
         if thread_id is not None:
             payload["message_thread_id"] = thread_id
         if reply_to is not None:
@@ -116,9 +130,15 @@ class TelegramClient:
         return int(result["message_id"])
 
     async def edit_message_text(
-        self, chat_id: int, message_id: int, text: str, *, html: bool = True
+        self,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        *,
+        html: bool = True,
+        buttons: Buttons | None = None,
     ) -> None:
-        """Replace a message's text; an unchanged text is not an error."""
+        """Replace a message's text (and its buttons); an unchanged text is not an error."""
         payload: dict[str, Any] = {
             "chat_id": chat_id,
             "message_id": message_id,
@@ -127,11 +147,37 @@ class TelegramClient:
         }
         if html:
             payload["parse_mode"] = "HTML"
+        if buttons is not None:
+            payload["reply_markup"] = inline_keyboard(buttons)
         try:
             await self._call("editMessageText", payload)
         except TelegramError as exc:
             if "message is not modified" not in exc.description:
                 raise
+
+    async def edit_message_reply_markup(self, chat_id: int, message_id: int) -> None:
+        """Remove a message's buttons."""
+        try:
+            await self._call(
+                "editMessageReplyMarkup",
+                {
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "reply_markup": {"inline_keyboard": []},
+                },
+            )
+        except TelegramError as exc:
+            if "message is not modified" not in exc.description:
+                raise
+
+    async def answer_callback_query(
+        self, query_id: str, text: str | None = None, *, alert: bool = False
+    ) -> None:
+        """Acknowledge a button press: a short notice, or a dialog with ``alert``."""
+        payload: dict[str, Any] = {"callback_query_id": query_id, "show_alert": alert}
+        if text:
+            payload["text"] = text[:200]
+        await self._call("answerCallbackQuery", payload)
 
     async def send_chat_action(
         self, chat_id: int, action: str = "typing", *, thread_id: int | None = None

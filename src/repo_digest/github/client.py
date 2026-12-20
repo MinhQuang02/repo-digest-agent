@@ -31,11 +31,14 @@ log = structlog.get_logger(__name__)
 
 
 class GitHubError(Exception):
-    """A GitHub request failed; the message is safe to show to users."""
+    """A GitHub request failed; the message is safe to show to users. `detail` is
+    GitHub's own explanation, when its answer had one ("Dependabot alerts are disabled
+    for this repository.")."""
 
-    def __init__(self, message: str, status: int | None = None) -> None:
+    def __init__(self, message: str, status: int | None = None, detail: str | None = None) -> None:
         super().__init__(message)
         self.status = status
+        self.detail = detail
 
 
 class NotFoundError(GitHubError):
@@ -43,7 +46,7 @@ class NotFoundError(GitHubError):
 
 
 class RepositoryNotFoundError(NotFoundError):
-    """The repository does not exist, is private, or is not accessible."""
+    """The repository does not exist or the token cannot read it."""
 
 
 @dataclass(frozen=True)
@@ -284,6 +287,25 @@ class GitHubClient:
                     facts[sha] = _commit_facts(node, default_branch)
         return facts
 
+    # Monitors (ADR 0025)
+
+    async def ci_rollups(
+        self, owner: str, name: str, branch: str, count: int = 10
+    ) -> list[dict[str, Any]]:
+        """The newest commits of ``branch``, each with GitHub's rollup of its checks and
+        statuses (``None`` for a commit without any), newest first."""
+        data = await self.graphql(_CI_QUERY, {"o": owner, "n": name, "b": f"refs/heads/{branch}",
+                                              "count": count})  # fmt: skip
+        ref = (data.get("repository") or {}).get("ref") or {}
+        history = (ref.get("target") or {}).get("history") or {}
+        return [node for node in history.get("nodes") or [] if node]
+
+    async def recent_pulls(self, owner: str, name: str, count: int = 50) -> list[dict[str, Any]]:
+        """The pull requests updated last, newest first, with labels, author and files."""
+        data = await self.graphql(_PULLS_QUERY, {"o": owner, "n": name, "count": count})
+        pulls = (data.get("repository") or {}).get("pullRequests") or {}
+        return [node for node in pulls.get("nodes") or [] if node]
+
     # Tags and releases
 
     async def list_tag_refs(
@@ -442,7 +464,11 @@ class GitHubClient:
             if response.status_code < 300 or response.status_code == 304:
                 return response
             if response.status_code == 404:
-                raise not_found(f"{what} not found or not public", 404)
+                raise not_found(
+                    f"{what} not found or not readable with the GitHub token",
+                    404,
+                    _github_message(response),
+                )
             wait = _rate_limit_wait(response)
             if wait is not None:
                 if last or wait > self._max_wait:
@@ -458,6 +484,7 @@ class GitHubClient:
             raise GitHubError(
                 f"GitHub {what} request failed with HTTP {response.status_code}",
                 response.status_code,
+                _github_message(response),
             )
         raise AssertionError("unreachable")
 
@@ -465,6 +492,18 @@ class GitHubClient:
         delay = float(2 ** (attempt - 1))
         log.warning("github.retry", path=path, reason=reason, delay_seconds=delay)
         await self._sleep(delay)
+
+
+def _github_message(response: httpx.Response) -> str | None:
+    """The `message` of a GitHub error answer, shortened; None without one."""
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    message = body.get("message") if isinstance(body, dict) else None
+    if not isinstance(message, str) or not message.strip():
+        return None
+    return " ".join(message.split())[:160]
 
 
 def _rate_limit_wait(response: httpx.Response) -> float | None:
@@ -519,3 +558,60 @@ def _commit_facts(node: dict[str, Any], default_branch: str) -> CommitFacts:
         changed_files=node.get("changedFilesIfAvailable"),
         pull_requests=tuple(prs),
     )
+
+
+_CI_QUERY = """
+query($o: String!, $n: String!, $b: String!, $count: Int!) {
+  repository(owner: $o, name: $n) {
+    ref(qualifiedName: $b) {
+      target {
+        ... on Commit {
+          history(first: $count) {
+            nodes {
+              oid
+              committedDate
+              statusCheckRollup {
+                state
+                contexts(first: 50) {
+                  nodes {
+                    __typename
+                    ... on CheckRun {
+                      name
+                      conclusion
+                      detailsUrl
+                      checkSuite { workflowRun { workflow { name } } }
+                    }
+                    ... on StatusContext { context state targetUrl }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+_PULLS_QUERY = """
+query($o: String!, $n: String!, $count: Int!) {
+  repository(owner: $o, name: $n) {
+    pullRequests(first: $count, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes {
+        number
+        title
+        url
+        body
+        isDraft
+        createdAt
+        mergedAt
+        baseRefName
+        author { login }
+        labels(first: 20) { nodes { name } }
+        files(first: 100) { nodes { path } }
+      }
+    }
+  }
+}
+"""

@@ -10,9 +10,14 @@ memory settings and no automatic garbage collection.
 Git processes untrusted data. Mirrors are bare (no checkout, no hooks, no
 submodules), user and system git configuration is ignored, and only the
 protocols given to ``Mirror`` (HTTPS in production) are allowed.
+
+A token (private repositories, ADR 0024) reaches git only through its environment,
+as an HTTP header for github.com: never in the URL, the mirror's configuration, the
+command line or an error message.
 """
 
 import asyncio
+import base64
 import os
 import re
 import secrets
@@ -99,6 +104,16 @@ class FileChange:
     deletions: int | None
 
 
+def auth_env(token: str) -> dict[str, str]:
+    """Git configuration from the environment: the token as basic auth for github.com."""
+    credentials = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    return {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "http.https://github.com/.extraHeader",
+        "GIT_CONFIG_VALUE_0": f"Authorization: Basic {credentials}",
+    }
+
+
 class GitLimits:
     """Process-wide limits on concurrent clones and fetches (ADR 0002, item 3)."""
 
@@ -116,6 +131,7 @@ class Mirror:
         *,
         protocols: str = "https",
         min_free_bytes: int = 0,
+        token: str | None = None,
     ) -> None:
         self.path = path
         self.url = url
@@ -130,6 +146,8 @@ class Mirror:
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_ALLOW_PROTOCOL": protocols,
         }
+        if token:
+            self._env |= auth_env(token)
 
     def exists(self) -> bool:
         return (self.path / "HEAD").is_file()

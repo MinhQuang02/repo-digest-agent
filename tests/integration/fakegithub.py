@@ -42,7 +42,18 @@ class FakeGitHub:
         self.comments: dict[int, list[dict[str, Any]]] = {}
         self.reviews: dict[int, list[dict[str, Any]]] = {}
         self.transferred: dict[int, str] = {}  # issue number -> where GitHub redirects
+        self.private = False
+        # Monitors (ADR 0025): the default branch's commits with their check rollups
+        # (newest first; None for a commit without checks), the pull requests updated
+        # last, and security alerts by source (a list, or an HTTP status to answer).
+        self.rollups: list[tuple[str, dict[str, Any] | None]] = []
+        self.pulls: list[dict[str, Any]] = []
+        self.security: dict[str, list[dict[str, Any]] | int] = {}
         base = f"{API_URL}/repos/{owner}/{name}"
+        for source, path in SECURITY_PATHS.items():
+            router.get(url__regex=rf"^{re.escape(base)}/{path}(\?|$)").mock(
+                side_effect=lambda request, source=source: self._security(source)
+            )
         router.get(f"{API_URL}/search/issues").mock(side_effect=self._search)
         router.get(url__regex=rf"^{re.escape(base)}/issues/(?P<n>\d+)$").mock(
             side_effect=self._issue
@@ -149,7 +160,7 @@ class FakeGitHub:
                 "name": self.name,
                 "owner": {"login": self.owner},
                 "default_branch": self.branch,
-                "private": False,
+                "private": self.private,
                 "archived": False,
             },
         )
@@ -312,11 +323,51 @@ class FakeGitHub:
             },
         )
 
+    def rollup(self, state: str, *failing: str) -> dict[str, Any]:
+        """A commit's check rollup: ``state`` (SUCCESS, FAILURE, PENDING), failed runs."""
+        runs = [{"__typename": "CheckRun", "name": name, "conclusion": "FAILURE",
+                 "detailsUrl": f"https://github.com/{self.owner}/{self.name}/actions/runs/1",
+                 "checkSuite": {"workflowRun": {"workflow": {"name": "CI"}}}}
+                for name in failing]  # fmt: skip
+        return {"state": state, "contexts": {"nodes": runs}}
+
+    def pull(
+        self, number: int, *, title: str = "", files: tuple[str, ...] = (),
+        labels: tuple[str, ...] = (), author: str = "alice", created: datetime,
+        merged: datetime | None = None,
+    ) -> None:  # fmt: skip
+        self.pulls.insert(0, {
+            "number": number, "title": title or f"PR {number}",
+            "url": f"https://github.com/{self.owner}/{self.name}/pull/{number}", "body": "",
+            "isDraft": False, "createdAt": _iso(created),
+            "mergedAt": _iso(merged) if merged else None, "baseRefName": self.branch,
+            "author": {"login": author}, "labels": {"nodes": [{"name": n} for n in labels]},
+            "files": {"nodes": [{"path": f} for f in files]},
+        })  # fmt: skip
+
+    def _security(self, source: str) -> httpx.Response:
+        rows = self.security.get(source, 404)
+        if rows == 404:
+            return httpx.Response(404, json={"message": "Not Found"})
+        if isinstance(rows, int):  # GitHub's answer for a feature the repository turned off
+            return httpx.Response(
+                rows, json={"message": f"{source} is disabled for this repository."}
+            )
+        return httpx.Response(200, json=rows)
+
     def _graphql(self, request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         query = body["query"]
         if "blame(path" in query:
             return self._blame(body["variables"])
+        if "statusCheckRollup" in query:
+            nodes = [{"oid": sha, "committedDate": "2026-10-15T00:00:00Z",
+                      "statusCheckRollup": rollup} for sha, rollup in self.rollups]  # fmt: skip
+            ref = {"target": {"history": {"nodes": nodes}}}
+            return httpx.Response(200, json={"data": {"repository": {"ref": ref}}})
+        if "pullRequests(" in query:
+            pulls = {"nodes": self.pulls}
+            return httpx.Response(200, json={"data": {"repository": {"pullRequests": pulls}}})
         repository = {}
         for alias, sha in re.findall(r'(c\d+): object\(oid: "([0-9a-f]{40})"\)', query):
             parent = self.origin.git("rev-list", "--parents", "-n", "1", sha).split()[1:2]
@@ -367,6 +418,18 @@ class FakeGitHub:
     def _tag(self, request: httpx.Request, sha: str) -> httpx.Response:
         target = self.origin.git("rev-parse", f"{sha}^{{commit}}")
         return httpx.Response(200, json={"object": {"sha": target, "type": "commit"}})
+
+
+SECURITY_PATHS = {
+    "dependabot": "dependabot/alerts",
+    "code_scanning": "code-scanning/alerts",
+    "secret_scanning": "secret-scanning/alerts",
+    "advisory": "security-advisories",
+}
+
+
+def _iso(at: datetime) -> str:
+    return at.isoformat().replace("+00:00", "Z")
 
 
 def _text(issue: dict[str, Any]) -> str:

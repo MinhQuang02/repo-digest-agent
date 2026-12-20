@@ -257,8 +257,7 @@ digests failed today and why?"), manages any subscription and sends announcement
 groups (`/announce all <text>`, then `/announce confirm`, for a maintenance window for
 example); `/help` there lists the commands. Keep only operators in it; its Telegram admins are the ones who can write.
 
-Required: `GITHUB_TOKEN` (fine-grained, public repositories read-only),
-`TELEGRAM_BOT_TOKEN`, `TELEGRAM_ADMIN_CHAT_ID`, `API_PASSWORD` (the api's basic-auth
+Required: `GITHUB_TOKEN` (see "The GitHub token" below), `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ADMIN_CHAT_ID`, `API_PASSWORD` (the api's basic-auth
 password, a long random value; `API_USERNAME` defaults to `admin`), and for guides
 `GLM_BASE_URL` and `GLM_API_KEY` (or `ANTHROPIC_API_KEY` for subscriptions
 importing with Opus); `check-config` names any of them that is missing. Optional:
@@ -269,6 +268,36 @@ The other keys are optional too; see
 `GITHUB_CONCURRENCY`, `NOISE_MAX_FILE_KB`, `CI_GLOBS`, `TEST_GLOBS`; chat keys:
 `ChatConfig`, for example `CHAT_GITHUB_TOKEN` for questions, `CHAT_CONCURRENCY`,
 `CHAT_TOOL_BUDGET`, `CHAT_GITHUB_QUOTA_RESERVE`).
+
+### The GitHub token
+
+Every repository the token can read can be followed, public or private (ADR 0024):
+its code, diffs and pull requests then reach the LLM endpoint and the subscribed
+Telegram group. Give the token only the repositories you mean to follow. A
+fine-grained token needs, for those repositories:
+
+| Permission | Access | For |
+|---|---|---|
+| Metadata | read | everything (always granted) |
+| Contents | read | mirrors (git over HTTPS), commits, tags, releases, comparisons |
+| Pull requests, Issues | read | change groups, watch rules, the chat's GitHub tools |
+| Commit statuses, Actions | read | the CI status of the default branch (ADR 0025) |
+| Dependabot alerts, Code scanning alerts, Secret scanning alerts | read | security alerts (optional; usually only on repositories you administer) |
+
+A classic token with the `repo` scope covers all of them (`public_repo` is enough for
+public repositories only, without security alerts). Public repositories other people
+own only need the token's default read access; their published security advisories
+are readable by anyone. `/status` in the group lists the security sources the token
+cannot read.
+
+### Instant alerts
+
+Groups choose what interrupts them between digests with `/alerts` (buttons: new
+releases, deleted or moved tags, force-pushes, the default branch's CI turning red or
+green, security alerts above a severity, pull requests matching `/watch` rules). All of
+them are off until a Telegram admin of the group turns them on; they are checked after
+every hourly sync (`SYNC_INTERVAL_MINUTES`) and sent as one message per sync (ADR 0025).
+The same settings are `alerts` and `watch` in `PATCH /subscriptions/{id}`.
 
 ## The chat service
 

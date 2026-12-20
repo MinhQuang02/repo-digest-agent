@@ -1,16 +1,20 @@
 # CLAUDE.md: Repo Digest Agent
 
-Watches public GitHub repositories and, on each subscription's cron schedule,
-posts a Vietnamese digest of the default branch's technical changes to a Telegram
-group. Members of the group @mention the bot to ask about those repositories, and
-admins manage the group's subscriptions with commands (the chat agent). Python
+Watches GitHub repositories (public, or private when the token can read them) and,
+on each subscription's cron schedule, posts a Vietnamese digest of the default branch's
+technical changes to a Telegram group. Members of the group @mention the bot to ask
+about those repositories, admins manage the group's subscriptions with commands (the
+chat agent), and the instant alerts a group turned on (releases, tags, force-pushes,
+CI, security alerts, watched pull requests) arrive after each hourly sync. Python
 3.12, FastAPI, SQLAlchemy (async) on Postgres, Pydantic AI with GLM 5.3, Docker
 Compose on one VM.
 
-Status (2026-12-19): phases P0–P4 and C (the chat agent) are built and ran live from
+Status (2026-12-20): phases P0–P4 and C (the chat agent) are built and ran live from
 October 2026; P5 (operations, evaluation set) is next. Since 2026-12 the project is open
 source on GitHub and self-hostable from the published image with a `.env` (ADR 0022,
-0023); the next step is new features, agreed with the user before coding. The history
+0023). Private repositories (ADR 0024) and instant alerts with CI status, security
+alerts and watch rules (ADR 0025) were added on 2026-12-20; further features are agreed
+with the user before coding. The history
 of every phase and fix is in `CHANGELOG.md` under [Unreleased].
 
 ## Read first, in this order
@@ -24,7 +28,8 @@ of every phase and fix is in `CHANGELOG.md` under [Unreleased].
    especially 0007 (retries, and its "quality first, always deliver" amendment),
    0010, 0011 and 0013 (Pydantic AI, GLM), 0014–0017 (chat service, memory,
    per-chat authorization, live snapshots), 0018 (job order, guide updates as
-   jobs), 0019 (API basic auth), 0022–0023 (public image, configuration from `.env`).
+   jobs), 0019 (API basic auth), 0022–0023 (public image, configuration from `.env`),
+   0024 (private repositories), 0025 (instant alerts, CI, security, watch rules).
 4. `docs/deployment.md` for anything on the VM (compose services, secrets,
    `run-digest`, database access); `CONTRIBUTING.md` for setup and style.
 
@@ -41,6 +46,10 @@ module's job and rules; read them before changing a module.
 | Message layout, emoji sections, splitting | `telegram/render.py`, `pipeline.build_view`; texts in `telegram/messages.py` |
 | What counts as a change, cross-checks | `tracking/collect.py`, `tracking/groups.py`, `tracking/chain.py`, `gitmirror/mirror.py` |
 | Hourly sync, force-pushes, tags, releases | `tracking/collect.sync_repository`, `tracking/activity.py`, `tracking/refs.py` |
+| Instant alerts: what is told, keys, delivery | `monitor/alerts.py` (`run_monitors`, `deliver`), texts `telegram/messages.alert_*`; options `monitor/settings.py` |
+| CI status, security alerts, watch rules | `monitor/ci.py`, `monitor/security.py`, `monitor/watch.py`; GitHub queries `github/client.py` (`ci_rollups`, `recent_pulls`) |
+| `/alerts` buttons, `/watch` | `chat/commands.py` (`_cmd_alerts`, `press`, `_cmd_watch`), `chat/updates.py` (`Press`), `ChatService._on_press`; texts `chat/messages.py` |
+| Git credentials (private repositories) | `gitmirror/mirror.auth_env`, `jobs/handlers.repo_context` |
 | Project guide: sections, caps, path checks | `guide/sections.py`; building `guide/builder.py`; updating `guide/update.py` |
 | LLM behaviour: runaways, caps, probes | `agent/harness.py`, `agent/models.py`, `agent/tools.py` |
 | Jobs: import, sync, rebaseline, guide update | `jobs/handlers.py`, `pipeline.run_guide_update`; scheduling `scheduler/planner.py`, `scheduler/cron.py` |
@@ -102,6 +111,14 @@ module's job and rules; read them before changing a module.
   without `API_PASSWORD` (ADR 0019).
 - Digests go before background work; a guide update never takes the last free job
   slot (ADR 0018).
+- Instant alerts (ADR 0025): every kind is off until an admin turns it on; an event is
+  recorded at most once (unique key per subscription) and never sent twice once marked
+  sent; security alerts and watched pull requests start from a baseline; a monitor's
+  failure never fails the sync; alert links only to the subscribed repository; a
+  button press acts only on a subscription of the chat it was pressed in, and only an
+  admin's press changes anything.
+- The GitHub token reaches git only through its environment (ADR 0024): never in a
+  remote URL, a mirror's config, a command line or an error.
 
 ## Commands
 

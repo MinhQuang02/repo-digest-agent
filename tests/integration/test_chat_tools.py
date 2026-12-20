@@ -172,6 +172,7 @@ async def test_every_tool_answers_from_the_groups_own_data(
         ("github_list", {"what": "releases"}),
         ("github_file", {"path": "python/app.py"}),
         ("github_commits", {}),
+        ("github_checks", {}),
         ("search_chat_history", {"query": "sampler"}),
     ]
     assert {name for name, _ in chat_model.calls} == {tool.__name__ for tool in TOOLS}
@@ -195,6 +196,7 @@ async def test_every_tool_answers_from_the_groups_own_data(
     assert "print(2)" in result_of(chat_model, "python/app.py at main")
     assert "lines 1-2: " in result_of(chat_model, "Blame of python/sampler.py")
     assert "#7 [open] Sampler crashes" in result_of(chat_model, "results for")
+    assert "- tests: success" in result_of(chat_model, "Check runs of main")
     # Every result says where its data comes from and how fresh it is.
     assert f"code of sgl-project/sglang at {head[:12]}" in joined
     assert "(GitHub, fetched 2026-10-15 10:00 +07" in joined
@@ -230,7 +232,7 @@ async def test_no_tool_reaches_another_groups_data(
         "get_diff": {"sha": secret_head}, "blame": {"path": "secret.py"},
         "github_search": {"query": "x"}, "github_issue": {"number": 1},
         "github_pull": {"number": 1}, "github_list": {"what": "issues"},
-        "github_file": {"path": "secret.py"}, "github_commits": {},
+        "github_file": {"path": "secret.py"}, "github_commits": {}, "github_checks": {},
     }  # fmt: skip
     chat_model.calls = [(name, args | {"repo": target}) for name, args in with_repo.items()]
     # In its own scope, the attacker still tries the other group's objects and paths.

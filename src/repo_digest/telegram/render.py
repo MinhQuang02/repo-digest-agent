@@ -58,6 +58,8 @@ class DigestView:
     rest_hint: str = ""
     unanalysed: int = 0  # changes the model could not analyse (among the counted ones)
     limitations: list[str] = field(default_factory=list)
+    ci_failing_sha: str | None = None  # the default branch's CI is red at this commit
+    ci_failing: list[str] = field(default_factory=list)  # its failing checks
 
 
 def render(view: DigestView) -> list[str]:
@@ -124,6 +126,16 @@ def _blocks(view: DigestView) -> list[list[str]]:
         hint = f" ({escape_html(view.rest_hint)})" if view.rest_hint else ""
         link = f' · <a href="{view.compare_url}">xem tất cả</a>' if view.compare_url else ""
         blocks.append([f"➕ Còn {view.rest} thay đổi khác{hint}{link}"])
+    if view.ci_failing_sha:
+        sha = view.ci_failing_sha
+        commit = f'<a href="https://github.com/{view.repo}/commit/{sha}"><code>{sha[:7]}</code></a>'
+        checks = escape_html(", ".join(view.ci_failing[:5]))
+        blocks.append(
+            [
+                f"❌ <b>CI nhánh {escape_html(view.branch)} đang đỏ</b> ở {commit}"
+                + (f": {checks}" if checks else "")
+            ]
+        )
     if view.limitations:
         text = "; ".join(view.limitations)
         if len(text) > MAX_LIMITATIONS_CHARS:

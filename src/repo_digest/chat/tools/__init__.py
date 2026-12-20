@@ -12,6 +12,7 @@ from repo_digest.chat.tools.digests import (
     read_digest,
 )
 from repo_digest.chat.tools.github import (
+    github_checks,
     github_commits,
     github_file,
     github_issue,
@@ -27,7 +28,7 @@ TOOLS = (
     read_guide, list_dir, read_file, search_code, find_symbol,
     git_log, show_commit, get_diff, blame,
     github_search, github_issue, github_pull, github_list, github_file, github_commits,
-    search_chat_history,
+    github_checks, search_chat_history,
 )  # fmt: skip
 
 __all__ = ["ADMIN_TOOLS", "TOOLS"]

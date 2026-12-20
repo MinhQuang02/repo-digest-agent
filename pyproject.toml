@@ -1,7 +1,7 @@
 [project]
 name = "repo-digest"
 version = "0.1.0"
-description = "Watches public GitHub repositories and posts scheduled Vietnamese technical digests to Telegram."
+description = "Watches GitHub repositories and posts scheduled Vietnamese technical digests and opt-in instant alerts to Telegram."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]

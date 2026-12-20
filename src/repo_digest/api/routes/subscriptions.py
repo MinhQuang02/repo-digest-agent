@@ -22,9 +22,17 @@ from repo_digest.api.schemas import (
     SubscriptionCreate,
     SubscriptionOut,
     SubscriptionPatch,
+    WatchRuleIn,
 )
 from repo_digest.api.services import ApiServices, get_services
 from repo_digest.github.client import GitHubError, RepositoryNotFoundError, parse_repo_url
+from repo_digest.monitor.settings import (
+    ALERT_OPTIONS,
+    SettingsError,
+    checked_rules,
+    merged,
+    option,
+)
 from repo_digest.scheduler.cron import InvalidScheduleError, Schedule
 from repo_digest.scheduler.queue import enqueue
 from repo_digest.storage.models import (
@@ -88,6 +96,20 @@ PATCH_EXAMPLES = {
     "chat": {"summary": "Move to another group", "value": {"telegram_chat_id": -1009876543210}},
     "topic": {"summary": "Post into a forum topic", "value": {"telegram_thread_id": 42}},
     "no_topic": {"summary": "Leave the forum topic", "value": {"telegram_thread_id": None}},
+    "alerts": {
+        "summary": "Tell the group when CI breaks or recovers, and about new releases",
+        "value": {"alerts": {"ci": "changes", "release": "stable"}},
+    },
+    "watch": {
+        "summary": "Watch pull requests touching the auth code or labelled security",
+        "value": {
+            "alerts": {"watch": "on"},
+            "watch": [
+                {"type": "path", "value": "src/auth/**"},
+                {"type": "label", "value": "security"},
+            ],
+        },
+    },
 }
 REBASELINE_EXAMPLES = {
     "default": {"summary": "With the subscription's import model", "value": {}},
@@ -109,8 +131,9 @@ REBASELINE_EXAMPLES = {
         },
         **_errors(
             {
-                422: "Invalid input, or a check failed: repository not found or private, invalid "
-                "cron or time zone, or the bot cannot post to the chat (the message says which).",
+                422: "Invalid input, or a check failed: repository not found or not readable "
+                "with the token, invalid cron or time zone, or the bot cannot post to the chat "
+                "(the message says which).",
                 502: "GitHub could not be reached.",
             }
         ),
@@ -140,13 +163,11 @@ async def create_subscription(
     try:
         repo = await services.github.get_repository(owner, name)
     except RepositoryNotFoundError:
-        raise _unprocessable(f"repository {owner}/{name} not found or not public") from None
+        raise _unprocessable(
+            f"repository {owner}/{name} not found, or the GitHub token cannot read it"
+        ) from None
     except GitHubError as exc:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"GitHub check failed: {exc}") from None
-    if repo.private:
-        raise _unprocessable(
-            f"repository {repo.full_name} is private; only public ones are supported"
-        )
 
     async with services.sessions() as session:
         existing = await _find(session, repo.id, body.telegram_chat_id)
@@ -165,6 +186,7 @@ async def create_subscription(
             timezone=body.timezone,
             import_model=body.import_model or services.config.import_model_default,
             status=SubscriptionStatus.IMPORTING,
+            private=repo.private,
         )
         session.add(sub)
         try:
@@ -184,7 +206,11 @@ async def create_subscription(
             payload={"model": sub.import_model},
         )
         text = messages.subscription_confirmed(
-            repo.full_name, repo.default_branch, schedule.expression, body.timezone
+            repo.full_name,
+            repo.default_branch,
+            schedule.expression,
+            body.timezone,
+            private=repo.private,
         )
         await _confirm_chat(session, services, body.telegram_chat_id, body.telegram_thread_id, text)
         await session.commit()
@@ -217,12 +243,13 @@ async def get_subscription(subscription_id: int, services: Services) -> Subscrip
 @router.patch(
     "/{subscription_id}",
     tags=["subscriptions"],
-    summary="Change schedule or chat",
+    summary="Change schedule, chat, alerts or watch rules",
     responses=_errors(
         {
             404: NOT_FOUND,
             409: "The new chat already has a subscription for this repository.",
-            422: "Invalid cron or time zone, or the bot cannot post to the new chat.",
+            422: "Invalid cron, time zone, alert setting or watch rule, or the bot cannot "
+            "post to the new chat.",
         }
     ),
 )
@@ -233,10 +260,23 @@ async def update_subscription(
 ) -> SubscriptionOut:
     """Only the fields present change. A new schedule moves `next_run_at` (still at
     most one digest per local day). A new chat or topic must accept a confirmation
-    message from the bot, which **is posted there**."""
+    message from the bot, which **is posted there**. `alerts` changes only the kinds
+    it names; `watch` replaces the rules."""
     fields = body.model_fields_set
+    try:
+        if body.alerts is not None:
+            merged({}, body.alerts)  # checked before anything is read
+        rules = (
+            checked_rules(r.model_dump() for r in body.watch) if body.watch is not None else None
+        )
+    except SettingsError as exc:
+        raise _unprocessable(str(exc)) from None
     async with services.sessions() as session:
         sub = await _get(session, subscription_id, for_update=True)
+        if body.alerts is not None:
+            sub.alerts = merged(sub.alerts or {}, body.alerts)
+        if rules is not None:
+            sub.watch = rules
         cron = body.cron if body.cron is not None else sub.cron
         timezone = body.timezone if body.timezone is not None else sub.timezone
         schedule = _schedule(cron, timezone)
@@ -461,5 +501,10 @@ async def _out(session: AsyncSession, sub: Subscription) -> SubscriptionOut:
             if run
             else None
         ),
+        private=sub.private,
+        alerts={kind: option(sub.alerts or {}, kind) for kind in ALERT_OPTIONS},
+        watch=[WatchRuleIn(**rule) for rule in sub.watch or []],
+        ci=(sub.monitor or {}).get("ci"),
+        security=(sub.monitor or {}).get("security"),
         created_at=sub.created_at,
     )

@@ -99,10 +99,18 @@ async def test_create_subscription(
         "next_run_at": None,
         "last_checkpoint": None,
         "last_run": None,
+        "private": False,
+        "alerts": dict.fromkeys(
+            ("release", "tag", "force_push", "ci", "security", "watch"), "off"
+        ),  # every instant alert is off until an admin turns it on (ADR 0025)
+        "watch": [],
+        "ci": None,
+        "security": None,
         "created_at": "",
     }
     [confirmation] = sent_texts(mock_http, -1001)
     assert "Đã đăng ký theo dõi <b>sgl-project/sglang</b>" in confirmation
+    assert "repo private" not in confirmation
     async with sessions() as session:
         job = await session.scalar(select(Job))
     assert job is not None
@@ -140,17 +148,22 @@ async def test_invalid_input_is_rejected_before_any_call(
     assert not [c for c in mock_http.calls if c.request.url.host != "test"]
 
 
-async def test_missing_or_private_repository(
+async def test_a_missing_repository_is_refused_and_a_private_one_followed(
     client: httpx.AsyncClient, mock_http: respx.MockRouter
 ) -> None:
     route = mock_http.get(f"{GITHUB_API}/repos/sgl-project/sglang")
     route.respond(404, json={"message": "Not Found"})
-    assert (await client.post("/subscriptions", json=BODY)).status_code == 422
+    missing = await client.post("/subscriptions", json=BODY)
+    assert missing.status_code == 422
+    assert "token cannot read it" in missing.json()["detail"]
 
-    route.respond(json=REPO_JSON | {"private": True})
+    route.respond(json=REPO_JSON | {"private": True})  # the token can read it (ADR 0024)
+    mock_http.post(f"{TELEGRAM}/sendMessage").respond(json=telegram_ok())
     response = await client.post("/subscriptions", json=BODY)
-    assert response.status_code == 422
-    assert "private" in response.json()["detail"]
+    assert response.status_code == 202
+    assert response.json()["private"] is True
+    [confirmation] = sent_texts(mock_http, -1001)
+    assert "repo private" in confirmation
 
 
 @pytest.mark.usefixtures("github_ok")
@@ -216,6 +229,51 @@ async def test_patch_schedule_recomputes_next_run(
     assert body["next_run_at"] == "2026-10-16T00:30:00Z"  # 09:30 Tokyo, after 12:00 today
     bad = await client.patch(f"/subscriptions/{sub.id}", json={"cron": "*/5 * * * *"})
     assert bad.status_code == 422
+
+
+async def test_patch_alerts_and_watch_rules(
+    client: httpx.AsyncClient,
+    mock_http: respx.MockRouter,
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    sub = await add_subscription(sessions)
+    path = f"/subscriptions/{sub.id}"
+
+    first = await client.patch(path, json={"alerts": {"ci": "changes"}})
+    second = await client.patch(path, json={"alerts": {"release": "all", "ci": "failures"}})
+    off = await client.patch(path, json={"alerts": {"release": "off"}})
+    rules = await client.patch(
+        path,
+        json={"watch": [{"type": "path", "value": "/src/**"}, {"type": "PATH", "value": "src/**"},
+                        {"type": "author", "value": "@Alice"}]},
+    )  # fmt: skip
+
+    assert first.status_code == 200
+    assert first.json()["alerts"]["ci"] == "changes"
+    assert first.json()["alerts"]["release"] == "off"
+    assert second.json()["alerts"] | {} == {
+        "release": "all",
+        "tag": "off",
+        "force_push": "off",
+        "ci": "failures",
+        "security": "off",
+        "watch": "off",
+    }
+    assert off.json()["alerts"]["release"] == "off"
+    assert off.json()["alerts"]["ci"] == "failures"  # only the kinds named change
+    assert rules.json()["watch"] == [
+        {"type": "path", "value": "src/**"}, {"type": "author", "value": "Alice"},
+    ]  # fmt: skip
+    async with sessions() as session:
+        row = await session.get(Subscription, sub.id)
+    assert row is not None
+    assert row.alerts == {"ci": "failures"}  # only the kinds that are on are stored
+    for bad in ({"alerts": {"ci": "loud"}}, {"alerts": {"fire": "on"}},
+                {"watch": [{"type": "colour", "value": "red"}]},
+                {"watch": [{"type": "label", "value": " "}]}):  # fmt: skip
+        response = await client.patch(path, json=bad)
+        assert response.status_code == 422, bad
+    assert sent_texts(mock_http) == []  # settings changes post nothing
 
 
 @pytest.mark.usefixtures("telegram_send")
